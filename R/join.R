@@ -262,13 +262,13 @@ join_variables <- function(
 }
 
 ################################################################################
-#' Join hourly, daily, and static covariates to observations
+#' Join hourly, daily, annual, and static covariates to observations
 #'
 #' @description
 #' Left-join Parquet covariate tables onto an observation table, such as AQS,
 #' using location identifiers and resolution-specific temporal keys. Write
-#' only rows with non-NULL values in every output column to Parquet using
-#' SedonaDB.
+#' the combined rows to Parquet using SedonaDB, optionally omitting rows with
+#' NULL values.
 #'
 #' @param input character(1). Path to one existing observation Parquet file
 #'   containing the columns named by `locs_id` and `time_id`. A directory or
@@ -300,13 +300,22 @@ join_variables <- function(
 #'   with their resolution and dataset label, for example `hourly_geos_co_0`
 #'   for column `co_0` in `hourly = list(geos = geos_files)`. Defaults to
 #'   `FALSE`.
+#' @param na_omit logical(1). Whether to remove rows containing SQL `NULL` in
+#'   any output column. Defaults to `TRUE`.
+#' @param annual NULL, character, or named list. Annual covariate inputs
+#'   containing the columns named by `locs_id` and `year_id`. Accepts the same
+#'   file, directory, and named-list forms as `hourly`. Defaults to `NULL`.
+#' @param year_id character(1). Year column in annual covariate tables.
+#'   Defaults to `"year"`. Supply integer calendar years (for example `2020`)
+#'   as numbers or strings castable to a SQL integer. A separate year column
+#'   is not required in the observation table.
 #'
 #' @details
-#' The names supplied to `locs_id`, `time_id`, and `date_id` must be distinct
-#' and non-empty. Named lists must have distinct, non-empty labels within each
-#' resolution. Repeated file paths within a source are removed after path
-#' normalization. Combine variable-specific tables with [join_variables()]
-#' before supplying their batch files as one source.
+#' The names supplied to `locs_id`, `time_id`, `date_id`, and `year_id` must be
+#' distinct and non-empty. Named lists must have distinct, non-empty labels
+#' within each resolution. Repeated file paths within a source are removed
+#' after path normalization. Combine variable-specific tables with
+#' [join_variables()] before supplying their batch files as one source.
 #'
 #' Temporal matching depends on the covariate resolution:
 #' \itemize{
@@ -315,6 +324,8 @@ join_variables <- function(
 #'     retained without hour truncation in the output.
 #'   \item Daily tables match on location and the date derived from the
 #'     observation timestamp.
+#'   \item Annual tables match on location and the calendar year derived from
+#'     the observation timestamp, repeating values throughout that year.
 #'   \item Static tables match only on location and repeat their values across
 #'     matching observation rows.
 #' }
@@ -326,17 +337,21 @@ join_variables <- function(
 #' averaging windows.
 #'
 #' Right-hand keys must be non-missing and unique after temporal normalization.
-#' Multiple records for the same location and normalized hour or date cause an
-#' error; they are not aggregated. GEOS `level` is retained as a data column,
-#' not used as an additional join key. Supply only one record per location and
-#' normalized hour, selecting a single level before joining if necessary.
+#' Multiple records for the same location and normalized hour, date, or year
+#' cause an error; they are not aggregated. GEOS `level` is retained as a data
+#' column, not used as an additional join key. Supply only one record per
+#' location and normalized hour, selecting a single level before joining if
+#' necessary.
 #' Repeated observation keys are not deduplicated, and no additional
 #' observation hours are generated.
 #'
-#' After joining, rows containing SQL `NULL` in any output column are removed.
-#' This includes unmatched covariates, missing values in matched covariate
-#' columns, and missing values in any original observation column. Only
-#' observations with non-NULL values throughout the combined row are written.
+#' With `na_omit = TRUE`, rows containing SQL `NULL` in any output column are
+#' removed. This includes unmatched covariates, missing values in matched
+#' covariate columns, and missing values in any original observation column.
+#' Only observations with non-NULL values throughout the combined row are
+#' written.
+#' Set `na_omit = FALSE` to retain all observation rows, including unmatched
+#' years.
 #'
 #' All observation columns and non-key covariate columns are retained. Column
 #' conflicts after optional prefixing cause an error. Every output column name
@@ -366,10 +381,12 @@ join_variables <- function(
 #'   output = file.path("outdir"),
 #'   hourly = list(geos = "data/geos_variables"),
 #'   daily = list(hms = "data/hms_covariates"),
+#'   annual = list(landcover = "data/annual_landcover"),
 #'   static = list(elevation = "data/elevation.parquet"),
 #'   locs_id = "site_id",
 #'   time_id = "time",
 #'   date_id = "date",
+#'   year_id = "year",
 #'   prefix = TRUE
 #' )
 #' }
@@ -384,7 +401,9 @@ join_covariates <- function(
   time_id = "time",
   date_id = "date",
   prefix = FALSE,
-  na_omit = TRUE
+  na_omit = TRUE,
+  annual = NULL,
+  year_id = "year"
 ) {
   # ----------------------------------------------------------------------------
   # Check `input` and contents.
@@ -398,14 +417,15 @@ join_covariates <- function(
   # ----------------------------------------------------------------------------
   amadeusdb::check_output(output)
   # ----------------------------------------------------------------------------
-  # Ensure `locs_id`, `time_id`, and `date_id` are characters.
+  # Ensure location and temporal column names are characters.
   checkmate::assert_string(locs_id, min.chars = 1L)
   checkmate::assert_string(time_id, min.chars = 1L)
   checkmate::assert_string(date_id, min.chars = 1L)
+  checkmate::assert_string(year_id, min.chars = 1L)
   # ----------------------------------------------------------------------------
-  # Ensure `locs_id`, `time_id`, and `date_id` are unique.
+  # Ensure location and temporal column names are unique.
   checkmate::assert_character(
-    c(locs_id, time_id, date_id),
+    c(locs_id, time_id, date_id, year_id),
     any.missing = FALSE,
     unique = TRUE
   )
@@ -418,13 +438,19 @@ join_covariates <- function(
   locs_id_sql <- amadeusdb::quote_sql(locs_id)
   time_id_sql <- amadeusdb::quote_sql(time_id)
   date_id_sql <- amadeusdb::quote_sql(date_id)
+  year_id_sql <- amadeusdb::quote_sql(year_id)
   # ----------------------------------------------------------------------------
   # Expand each optional resolution into its separate source tables.
   # A character vector is ONE table's batch files; a named list is MANY tables.
   list_inputs <- list(aqs = input)
   chr_source_types <- c(aqs = "aqs")
   chr_source_labels <- c(aqs = "aqs")
-  list_resolutions <- list(hourly = hourly, daily = daily, static = static)
+  list_resolutions <- list(
+    hourly = hourly,
+    daily = daily,
+    annual = annual,
+    static = static
+  )
   # ----------------------------------------------------------------------------
   # Collect source tables for each requested temporal resolution.
   for (chr_resolution in names(list_resolutions)) {
@@ -565,12 +591,14 @@ join_covariates <- function(
     # --------------------------------------------------------------------------
     # Switch keys based on active data being processed.
     # Hourly tables require location and timestamp; daily tables require
-    # location and date; static tables require only the location identifier.
+    # location and date; annual tables require location and year; static
+    # tables require only the location identifier.
     chr_keys <- switch(
       chr_resolution,
       aqs = c(locs_id, time_id),
       hourly = c(locs_id, time_id),
       daily = c(locs_id, date_id),
+      annual = c(locs_id, year_id),
       static = locs_id
     )
     # --------------------------------------------------------------------------
@@ -603,6 +631,13 @@ join_covariates <- function(
         date_id_sql,
         " AS DATE) AS ",
         date_id_sql
+      )
+    } else if (chr_resolution == "annual") {
+      chr_projection[match(year_id, chr_columns)] <- paste0(
+        "CAST(",
+        year_id_sql,
+        " AS INTEGER) AS ",
+        year_id_sql
       )
     }
     # --------------------------------------------------------------------------
@@ -658,7 +693,7 @@ join_covariates <- function(
     }
     chr_output_columns <- c(chr_output_columns, chr_data_names)
     # --------------------------------------------------------------------------
-    # Check right-hand uniqueness AFTER timestamp/date normalization.
+    # Check right-hand uniqueness AFTER temporal normalization.
     # Duplicate right-hand keys would multiply AQS rows during the left join.
     # Only an at-most-one-row diagnostic is collected into R.
     # GROUP BY and HAVING detect repeated key combinations or NULL key
@@ -729,6 +764,18 @@ join_covariates <- function(
         ".",
         date_id_sql
       )
+    } else if (chr_resolution == "annual") {
+      # ------------------------------------------------------------------------
+      # Derive the observation year from its timestamp.
+      sql_condition <- paste0(
+        sql_condition,
+        " AND DATE_PART('year', a.",
+        time_id_sql,
+        ") = ",
+        chr_alias,
+        ".",
+        year_id_sql
+      )
     }
     # --------------------------------------------------------------------------
     # Define SQL left join statement.
@@ -760,7 +807,7 @@ join_covariates <- function(
     }
   }
   # ----------------------------------------------------------------------------
-  # Build one query. Daily/static values repeat over existing matching AQS rows.
+  # Build one query. Daily/annual/static values repeat over matching AQS rows.
   # No extra hours are generated, and missing covariates remain NULL.
   sql_merge1 <- paste0(
     "WITH\n",
