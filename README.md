@@ -30,11 +30,14 @@ missing. Timestamp keys must match exactly.
 ## Tier 3a: Join Covariates
 
 `join_covariates()` combines covariates from multiple data sources with an
-observation table using left joins that preserve every observation row.
+observation table using left joins.
 Hourly covariates match by location and calendar hour, daily covariates by
-location and date, and static covariates by location alone. Temporal keys
+location and date, annual covariates by location and calendar year, and static
+covariates by location alone. Supply annual tables through `annual`, with a
+`year` column (or set `year_id` to its name). Temporal keys
 must already represent UTC. The combined dataset is written to Parquet,
-with unmatched covariates left missing.
+omitting rows with missing values by default. Set `na_omit = FALSE` to preserve
+every observation row, with unmatched covariates left missing.
 
 ## Example
 The following example demonstrates how hourly (NASA GEOS CF) and daily (NOAA HMS Smoke) covariates 1) can be calculated with the `sedonadb`-backeded functions, 2) can be joined within a data source (if needed), and 3) joined between data sources to a common left table (target is U.S. EPA Air Quality System (AQS) sites). Function messages have been omitted for brevity.

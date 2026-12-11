@@ -2,7 +2,7 @@
 % Please edit documentation in R/join.R
 \name{join_covariates}
 \alias{join_covariates}
-\title{Join hourly, daily, and static covariates to observations}
+\title{Join hourly, daily, annual, and static covariates to observations}
 \usage{
 join_covariates(
   input,
@@ -14,7 +14,9 @@ join_covariates(
   time_id = "time",
   date_id = "date",
   prefix = FALSE,
-  na_omit = TRUE
+  na_omit = TRUE,
+  annual = NULL,
+  year_id = "year"
 )
 }
 \arguments{
@@ -56,6 +58,18 @@ is not required in the observation table.}
 with their resolution and dataset label, for example \code{hourly_geos_co_0}
 for column \code{co_0} in \code{hourly = list(geos = geos_files)}. Defaults to
 \code{FALSE}.}
+
+\item{na_omit}{logical(1). Whether to remove rows containing SQL \code{NULL} in
+any output column. Defaults to \code{TRUE}.}
+
+\item{annual}{NULL, character, or named list. Annual covariate inputs
+containing the columns named by \code{locs_id} and \code{year_id}. Accepts the same
+file, directory, and named-list forms as \code{hourly}. Defaults to \code{NULL}.}
+
+\item{year_id}{character(1). Year column in annual covariate tables.
+Defaults to \code{"year"}. Supply integer calendar years (for example \code{2020})
+as numbers or strings castable to a SQL integer. A separate year column
+is not required in the observation table.}
 }
 \value{
 A character vector of newly created \code{.parquet} file paths under \code{output}.
@@ -65,15 +79,15 @@ written to disk rather than returned as an R data frame.
 \description{
 Left-join Parquet covariate tables onto an observation table, such as AQS,
 using location identifiers and resolution-specific temporal keys. Write
-only rows with non-NULL values in every output column to Parquet using
-SedonaDB.
+the combined rows to Parquet using SedonaDB, optionally omitting rows with
+NULL values.
 }
 \details{
-The names supplied to \code{locs_id}, \code{time_id}, and \code{date_id} must be distinct
-and non-empty. Named lists must have distinct, non-empty labels within each
-resolution. Repeated file paths within a source are removed after path
-normalization. Combine variable-specific tables with \code{\link[=join_variables]{join_variables()}}
-before supplying their batch files as one source.
+The names supplied to \code{locs_id}, \code{time_id}, \code{date_id}, and \code{year_id} must be
+distinct and non-empty. Named lists must have distinct, non-empty labels
+within each resolution. Repeated file paths within a source are removed
+after path normalization. Combine variable-specific tables with
+\code{\link[=join_variables]{join_variables()}} before supplying their batch files as one source.
 
 Temporal matching depends on the covariate resolution:
 \itemize{
@@ -82,6 +96,8 @@ on both sides. The observation timestamp is cast to a SQL timestamp but
 retained without hour truncation in the output.
 \item Daily tables match on location and the date derived from the
 observation timestamp.
+\item Annual tables match on location and the calendar year derived from
+the observation timestamp, repeating values throughout that year.
 \item Static tables match only on location and repeat their values across
 matching observation rows.
 }
@@ -93,17 +109,21 @@ same clock-hour interval, rather than instantaneous measurements or other
 averaging windows.
 
 Right-hand keys must be non-missing and unique after temporal normalization.
-Multiple records for the same location and normalized hour or date cause an
-error; they are not aggregated. GEOS \code{level} is retained as a data column,
-not used as an additional join key. Supply only one record per location and
-normalized hour, selecting a single level before joining if necessary.
+Multiple records for the same location and normalized hour, date, or year
+cause an error; they are not aggregated. GEOS \code{level} is retained as a data
+column, not used as an additional join key. Supply only one record per
+location and normalized hour, selecting a single level before joining if
+necessary.
 Repeated observation keys are not deduplicated, and no additional
 observation hours are generated.
 
-After joining, rows containing SQL \code{NULL} in any output column are removed.
-This includes unmatched covariates, missing values in matched covariate
-columns, and missing values in any original observation column. Only
-observations with non-NULL values throughout the combined row are written.
+With \code{na_omit = TRUE}, rows containing SQL \code{NULL} in any output column are
+removed. This includes unmatched covariates, missing values in matched
+covariate columns, and missing values in any original observation column.
+Only observations with non-NULL values throughout the combined row are
+written.
+Set \code{na_omit = FALSE} to retain all observation rows, including unmatched
+years.
 
 All observation columns and non-key covariate columns are retained. Column
 conflicts after optional prefixing cause an error. Every output column name
@@ -121,10 +141,12 @@ covariate_files <- join_covariates(
   output = file.path("outdir"),
   hourly = list(geos = "data/geos_variables"),
   daily = list(hms = "data/hms_covariates"),
+  annual = list(landcover = "data/annual_landcover"),
   static = list(elevation = "data/elevation.parquet"),
   locs_id = "site_id",
   time_id = "time",
   date_id = "date",
+  year_id = "year",
   prefix = TRUE
 )
 }
