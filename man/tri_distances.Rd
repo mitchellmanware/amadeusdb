@@ -4,7 +4,7 @@
 \alias{tri_distances}
 \title{Calculate one block of TRI location-to-source distances}
 \usage{
-tri_distances(locs, from, loc_rows, source_rows, threshold)
+tri_distances(locs, from, loc_rows, source_rows, threshold, neighbours = locs)
 }
 \arguments{
 \item{locs}{SpatVector. A nonempty block of extraction geometries, already
@@ -21,28 +21,37 @@ the rows of \code{from}, in the same order and of length \code{nrow(from)}.}
 \item{threshold}{numeric(1). Inclusive maximum distance in metres. Use \code{Inf}
 to retain all finite distances. \code{\link[=sedona_tri]{sedona_tri()}} supplies five times the
 largest decay range when thresholding is enabled.}
+
+\item{neighbours}{SpatVector. Neighbour-selection geometry in the same row
+order and CRS as \code{locs}. Supply polygon centroids from
+\code{\link[=tri_prepare_geometry]{tri_prepare_geometry()}}; for points this defaults to \code{locs}.}
 }
 \value{
 A data frame with \code{loc_row} and \code{source_row} containing the supplied
-full-table indices, and numeric \code{distance} in metres.
+full-table indices, plus numeric \code{distance} (weights) and
+\code{neighbour_distance} (selection) in metres.
 }
 \description{
-Measure every location/source pair in the supplied blocks once with
-\code{\link[terra:distance]{terra::distance()}}, retain finite distances within an inclusive cutoff,
-and attach the corresponding full-table row indices.
+Measure neighbour and weighting distances once per supplied block with
+\code{\link[terra:distance]{terra::distance()}}, retain finite pairs within the inclusive neighbour
+cutoff, and attach the corresponding full-table row indices.
 }
 \details{
 Locations vary fastest within each source, matching the column-major order
 of the distance matrix. Each retained row identifies one pair; repeated
 location identifiers are not aggregated here. Nonfinite distances and pairs
 beyond \code{threshold} are discarded. A block with no retained pairs returns
-a zero-row data frame with the same three columns.
+a zero-row data frame with the same four columns.
 
 The caller limits block dimensions, checks the row-index correspondence,
 and prepares compatible coordinate systems. This helper does not split
 inputs or transform geometries. \code{\link[=sedona_tri]{sedona_tri()}} uses blocks of at most
-1,000 locations by 1,000 sources, then reuses each distance for every target
-field and decay range; SQL applies the cutoff for each individual range.
+1,000 locations by 1,000 sources. Neighbour distances use \code{method = "geo"};
+weights use \code{method = "haversine"} on the original location geometry. Each
+is reused for every target field and range. With an infinite threshold, the
+neighbour calculation is skipped and its unused column reuses weighting
+distances.
+SQL applies each range's neighbour cutoff and source buffer eligibility.
 }
 \seealso{
 \code{\link[=sedona_tri]{sedona_tri()}}, \code{\link[=tri_fields]{tri_fields()}}, \code{\link[terra:distance]{terra::distance()}}

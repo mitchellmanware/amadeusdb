@@ -25,8 +25,9 @@
 #'   [amadeus::calculate_tri()]. NULL uses each target field's own values;
 #'   a single column is reused for all targets; otherwise supply one column
 #'   per target field in target-field order. One target with NULL warns.
-#' @param use_threshold logical(1). If TRUE, include distances at most five
-#'   times each decay range. FALSE includes all source points.
+#' @param use_threshold logical(1). If TRUE, apply the source buffer prefilter
+#'   and `"geo"` neighbour cutoff at five times each decay range, as in
+#'   [amadeus::calculate_tri()]. FALSE includes all source points.
 #' @param variables,chemical,industry_group,ignore_case Selection arguments
 #'   passed to [amadeus::process_tri()].
 #' @param radius numeric(1). Optional location buffer passed to
@@ -41,20 +42,26 @@
 #' Each covariate is `sum(C0 * exp(-3 * distance / decay_range))`, ignoring
 #' missing source values. Locations are transformed directly to NAD83
 #' (`EPSG:4269`) by [prepare_locs()], matching the CRS assigned by
-#' [amadeus::process_tri()], before any optional buffering. Distances use
-#' [terra::distance()], matching [amadeus::calculate_tri()]. Each
-#' location/source pair is measured only once per year, in blocks of at most
-#' 1,000 locations and 1,000 sources. The same distances serve every target
-#' field and decay range. When thresholding, pairs beyond the largest cutoff
-#' are discarded; SQL applies the individual cutoffs and sums contributions.
+#' [amadeus::process_tri()], before any optional buffering. Neighbour selection
+#' uses [terra::distance()] with `method = "geo"`; exponential-decay weights
+#' use `method = "haversine"`, matching the methods used by the current
+#' [amadeus::calculate_tri()]. Each method is calculated once per block each
+#' year, with at most 1,000 locations and 1,000 sources. The same
+#' distances serve every target field and decay range. Without thresholding,
+#' only weighting distances are calculated. When thresholding, pairs beyond the
+#' largest neighbour cutoff are discarded; SQL applies each range's neighbour
+#' cutoff and source eligibility before summing contributions.
 #' No full location-by-source distance matrix is retained.
 #' Location blocks, SQL templates, and query parameters are prepared once per
-#' call. Projected location blocks are prepared once per distinct source CRS.
+#' call. Projected location blocks, polygon centroids, and source-selection
+#' buffers are prepared once per distinct source CRS. Each range's buffers use
+#' all extraction locations; source eligibility is checked once per year/range.
 #' Source values are extracted once per year, and each source geometry block
 #' is sliced once before pairing it with the location blocks.
 #'
-#' Points, polygons, and multipolygons are supported. Distances are to the
-#' supplied geometry, not its centroid. Locations without contributing
+#' Points, polygons, and multipolygons are supported. Neighbour selection uses
+#' polygon centroids, as does [terra::nearby()] in the core function; weighting
+#' distances are to the supplied geometry. Locations without contributing
 #' sources receive zero. Every covariate, including non-air releases, receives
 #' a five-digit decay-range suffix. This avoids the ambiguous unsuffixed
 #' non-air columns currently returned by `calculate_tri()` for multiple ranges.
@@ -198,8 +205,12 @@ sedona_tri <- function(
   list_locs <- amadeusdb::batch_split(sf_register, 1000L)
   int_locs <- seq_along(list_locs)
   chr_locs_crs <- terra::crs(vect_locations)
-  list_vect_locs <- list(lapply(list_locs, function(l) vect_locations[l, ]))
-  dbl_threshold <- if (use_threshold) 5 * max(decay_range) else Inf
+  dbl_cutoffs <- if (use_threshold) 5 * decay_range else numeric(0)
+  dbl_threshold <- if (use_threshold) max(dbl_cutoffs) else Inf
+  list_geometry <- list(tri_prepare_geometry(
+    vect_locations, list_locs, dbl_cutoffs
+  ))
+  chr_source_ranges <- paste0("in_range_", seq_along(decay_range))
   list_params <- c(list(as.integer(use_threshold)), as.list(decay_range))
   list_sql <- lapply(
     c(
@@ -251,12 +262,6 @@ sedona_tri <- function(
       # Store each C0 vector once, separate from the shared distance table.
       df_source <- list_fields$source
       df_source$source_row <- seq_len(nrow(from))
-      sedonadb::sd_to_view(
-        sedonadb::as_sedonadb_dataframe(df_source),
-        "db_tri",
-        overwrite = TRUE
-      )
-      chr_views <- unique(c(chr_views, "db_tri"))
       # ------------------------------------------------------------------------
       # Reuse prepared blocks; project only if a different source CRS is found.
       chr_source_crs <- terra::crs(from)
@@ -265,12 +270,26 @@ sedona_tri <- function(
         vect_locs <- terra::project(vect_locations, chr_source_crs)
         chr_locs_crs <- c(chr_locs_crs, chr_source_crs)
         int_crs <- length(chr_locs_crs)
-        list_vect_locs[[int_crs]] <- lapply(
-          list_locs,
-          function(l) vect_locs[l, ]
+        list_geometry[[int_crs]] <- tri_prepare_geometry(
+          vect_locs, list_locs, dbl_cutoffs
         )
       }
-      list_year_locs <- list_vect_locs[[int_crs]]
+      list_year_geometry <- list_geometry[[int_crs]]
+      # ------------------------------------------------------------------------
+      # Match source buffer eligibility once per year/range, across all fields.
+      for (r in seq_along(decay_range)) {
+        df_source[[chr_source_ranges[r]]] <- if (use_threshold) {
+          terra::is.related(from, list_year_geometry$buffers[[r]], "intersects")
+        } else {
+          TRUE
+        }
+      }
+      sedonadb::sd_to_view(
+        sedonadb::as_sedonadb_dataframe(df_source),
+        "db_tri",
+        overwrite = TRUE
+      )
+      chr_views <- unique(c(chr_views, "db_tri"))
       list_sql_args$sql_sums <- list_fields$sql
       sql_tri <- glue::glue_data(list_sql$parts, .x = list_sql_args)
       list_sources <- amadeusdb::batch_split(df_source, 1000L)
@@ -278,13 +297,14 @@ sedona_tri <- function(
       for (s in list_sources) {
         vect_source <- from[s, ]
         for (l in int_locs) {
-          # One distance calculation per block, shared across fields/ranges.
+          # Each distance method is shared across every field and range.
           df_distance <- tri_distances(
-            list_year_locs[[l]],
+            list_year_geometry$locs[[l]],
             vect_source,
             list_locs[[l]],
             s,
-            dbl_threshold
+            dbl_threshold,
+            neighbours = list_year_geometry$neighbours[[l]]
           )
           if (!nrow(df_distance)) {
             next
@@ -523,12 +543,16 @@ tri_fill_columns <- function(
 #' nonnumeric source values, and duplicate output names raise errors.
 #'
 #' Selected source values are extracted once. Repeated `C0` selections share
-#' one source column. SQL refers to distances as `d.distance` and source values
+#' one source column. SQL refers to weighting distances as `d.distance`,
+#' neighbour distances as `d.neighbour_distance`, and source values
 #' as `s.c0_1`, `s.c0_2`, and so on, in first-appearance order among unique
 #' source-value fields. The caller supplies SQL parameter
 #' `$1` for the threshold flag and `$2` onward for the decay ranges in their
 #' supplied order. Each expression sums `C0 * exp(-3 * distance / decay_range)`;
-#' thresholding includes distances equal to five times the range. SQL ignores
+#' thresholding includes neighbour distances equal to five times the range and
+#' checks the source buffer eligibility flags `s.in_range_1`, `s.in_range_2`,
+#' and so on.
+#' SQL ignores
 #' missing source values and returns zero when no values contribute.
 #'
 #' This helper prepares source values and SQL text. It does not register views,
@@ -598,9 +622,11 @@ tri_fields <- function(
   sql_columns <- amadeusdb::quote_sql(chr_columns)
   chr_parameter <- paste0("CAST($", df_terms$range + 1L, " AS DOUBLE)")
   chr_sql <- paste0(
-    "COALESCE(SUM(CASE WHEN NOT CAST($1 AS BOOLEAN) OR d.distance <= 5 * ",
+    "COALESCE(SUM(CASE WHEN NOT CAST($1 AS BOOLEAN) OR (s.in_range_",
+    df_terms$range,
+    " AND d.neighbour_distance <= 5 * ",
     chr_parameter,
-    " THEN s.c0_",
+    ") THEN s.c0_",
     int_c0[df_terms$field],
     " * EXP(-3.0 * d.distance / ",
     chr_parameter,
@@ -617,12 +643,54 @@ tri_fields <- function(
 }
 
 ################################################################################
+#' Cache TRI location geometry and source-selection buffers
+#'
+#' @description
+#' Prepare location blocks, polygon centroid blocks for neighbour selection,
+#' and buffers covering all locations for each requested source cutoff.
+#'
+#' @param locs SpatVector. Locations already prepared in the source CRS.
+#' @param blocks list. Location row-index blocks from [batch_split()].
+#' @param thresholds numeric. Buffer distances, five times the decay ranges.
+#'   An empty vector disables buffering and centroid preparation.
+#'
+#' @return A list containing `locs` (weighting geometry blocks), `neighbours`
+#'   (centroid blocks for polygons, original blocks for points), and `buffers`
+#'   (one full-location buffer vector per threshold, using `quadsegs = 90`).
+#' @details
+#' The caller caches this result once per source CRS across all reporting years.
+#' Buffers include all locations, so source eligibility does not depend on block
+#' size. Polygon centroids match the default selection geometry in
+#' [terra::nearby()]; weights still use distances to the original geometry.
+#' @seealso [sedona_tri()], [tri_distances()]
+#' @keywords internal
+tri_prepare_geometry <- function(
+  locs,
+  blocks,
+  thresholds
+) {
+  list_locs <- lapply(blocks, function(rows) locs[rows, ])
+  list_neighbours <- list_locs
+  if (length(thresholds) && terra::geomtype(locs) == "polygons") {
+    vect_centroids <- terra::centroids(locs)
+    list_neighbours <- lapply(blocks, function(rows) vect_centroids[rows, ])
+  }
+  list(
+    locs = list_locs,
+    neighbours = list_neighbours,
+    buffers = lapply(thresholds, function(threshold) {
+      terra::buffer(locs, width = threshold, quadsegs = 90)
+    })
+  )
+}
+
+################################################################################
 #' Calculate one block of TRI location-to-source distances
 #'
 #' @description
-#' Measure every location/source pair in the supplied blocks once with
-#' [terra::distance()], retain finite distances within an inclusive cutoff,
-#' and attach the corresponding full-table row indices.
+#' Measure neighbour and weighting distances once per supplied block with
+#' [terra::distance()], retain finite pairs within the inclusive neighbour
+#' cutoff, and attach the corresponding full-table row indices.
 #'
 #' @param locs SpatVector. A nonempty block of extraction geometries, already
 #'   transformed to the CRS of `from`.
@@ -634,22 +702,30 @@ tri_fields <- function(
 #' @param threshold numeric(1). Inclusive maximum distance in metres. Use `Inf`
 #'   to retain all finite distances. [sedona_tri()] supplies five times the
 #'   largest decay range when thresholding is enabled.
+#' @param neighbours SpatVector. Neighbour-selection geometry in the same row
+#'   order and CRS as `locs`. Supply polygon centroids from
+#'   [tri_prepare_geometry()]; for points this defaults to `locs`.
 #'
 #' @details
 #' Locations vary fastest within each source, matching the column-major order
 #' of the distance matrix. Each retained row identifies one pair; repeated
 #' location identifiers are not aggregated here. Nonfinite distances and pairs
 #' beyond `threshold` are discarded. A block with no retained pairs returns
-#' a zero-row data frame with the same three columns.
+#' a zero-row data frame with the same four columns.
 #'
 #' The caller limits block dimensions, checks the row-index correspondence,
 #' and prepares compatible coordinate systems. This helper does not split
 #' inputs or transform geometries. [sedona_tri()] uses blocks of at most
-#' 1,000 locations by 1,000 sources, then reuses each distance for every target
-#' field and decay range; SQL applies the cutoff for each individual range.
+#' 1,000 locations by 1,000 sources. Neighbour distances use `method = "geo"`;
+#' weights use `method = "haversine"` on the original location geometry. Each
+#' is reused for every target field and range. With an infinite threshold, the
+#' neighbour calculation is skipped and its unused column reuses weighting
+#' distances.
+#' SQL applies each range's neighbour cutoff and source buffer eligibility.
 #'
 #' @return A data frame with `loc_row` and `source_row` containing the supplied
-#'   full-table indices, and numeric `distance` in metres.
+#'   full-table indices, plus numeric `distance` (weights) and
+#'   `neighbour_distance` (selection) in metres.
 #' @seealso [sedona_tri()], [tri_fields()], [terra::distance()]
 #' @keywords internal
 tri_distances <- function(
@@ -657,13 +733,23 @@ tri_distances <- function(
   from,
   loc_rows,
   source_rows,
-  threshold
+  threshold,
+  neighbours = locs
 ) {
-  dbl_distance <- as.vector(terra::distance(locs, from))
-  int_keep <- which(is.finite(dbl_distance) & dbl_distance <= threshold)
+  dbl_distance <- as.vector(terra::distance(locs, from, method = "haversine"))
+  dbl_neighbour <- if (is.finite(threshold)) {
+    as.vector(terra::distance(neighbours, from, method = "geo"))
+  } else {
+    dbl_distance
+  }
+  int_keep <- which(
+    is.finite(dbl_distance) & is.finite(dbl_neighbour) &
+      dbl_neighbour <= threshold
+  )
   data.frame(
     loc_row = loc_rows[(int_keep - 1L) %% length(loc_rows) + 1L],
     source_row = source_rows[(int_keep - 1L) %/% length(loc_rows) + 1L],
-    distance = dbl_distance[int_keep]
+    distance = dbl_distance[int_keep],
+    neighbour_distance = dbl_neighbour[int_keep]
   )
 }

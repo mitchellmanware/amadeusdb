@@ -48,8 +48,9 @@ and \code{lat}; spatial objects require a CRS.}
 a single column is reused for all targets; otherwise supply one column
 per target field in target-field order. One target with NULL warns.}
 
-\item{use_threshold}{logical(1). If TRUE, include distances at most five
-times each decay range. FALSE includes all source points.}
+\item{use_threshold}{logical(1). If TRUE, apply the source buffer prefilter
+and \code{"geo"} neighbour cutoff at five times each decay range, as in
+\code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}}. FALSE includes all source points.}
 
 \item{variables, chemical, industry_group, ignore_case}{Selection arguments
 passed to \code{\link[amadeus:process_tri]{amadeus::process_tri()}}.}
@@ -79,20 +80,26 @@ that sequence; a missing year raises an error from \code{\link[amadeus:process_t
 Each covariate is \code{sum(C0 * exp(-3 * distance / decay_range))}, ignoring
 missing source values. Locations are transformed directly to NAD83
 (\code{EPSG:4269}) by \code{\link[=prepare_locs]{prepare_locs()}}, matching the CRS assigned by
-\code{\link[amadeus:process_tri]{amadeus::process_tri()}}, before any optional buffering. Distances use
-\code{\link[terra:distance]{terra::distance()}}, matching \code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}}. Each
-location/source pair is measured only once per year, in blocks of at most
-1,000 locations and 1,000 sources. The same distances serve every target
-field and decay range. When thresholding, pairs beyond the largest cutoff
-are discarded; SQL applies the individual cutoffs and sums contributions.
+\code{\link[amadeus:process_tri]{amadeus::process_tri()}}, before any optional buffering. Neighbour selection
+uses \code{\link[terra:distance]{terra::distance()}} with \code{method = "geo"}; exponential-decay weights
+use \code{method = "haversine"}, matching the methods used by the current
+\code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}}. Each method is calculated once per block each
+year, with at most 1,000 locations and 1,000 sources. The same
+distances serve every target field and decay range. Without thresholding,
+only weighting distances are calculated. When thresholding, pairs beyond the
+largest neighbour cutoff are discarded; SQL applies each range's neighbour
+cutoff and source eligibility before summing contributions.
 No full location-by-source distance matrix is retained.
 Location blocks, SQL templates, and query parameters are prepared once per
-call. Projected location blocks are prepared once per distinct source CRS.
+call. Projected location blocks, polygon centroids, and source-selection
+buffers are prepared once per distinct source CRS. Each range's buffers use
+all extraction locations; source eligibility is checked once per year/range.
 Source values are extracted once per year, and each source geometry block
 is sliced once before pairing it with the location blocks.
 
-Points, polygons, and multipolygons are supported. Distances are to the
-supplied geometry, not its centroid. Locations without contributing
+Points, polygons, and multipolygons are supported. Neighbour selection uses
+polygon centroids, as does \code{\link[terra:nearby]{terra::nearby()}} in the core function; weighting
+distances are to the supplied geometry. Locations without contributing
 sources receive zero. Every covariate, including non-air releases, receives
 a five-digit decay-range suffix. This avoids the ambiguous unsuffixed
 non-air columns currently returned by \code{calculate_tri()} for multiple ranges.

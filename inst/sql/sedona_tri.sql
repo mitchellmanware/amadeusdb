@@ -1,5 +1,6 @@
--- Distances are measured once per location/source pair in the source CRS.
--- Reuse them for every C0 field and decay range, applying each cutoff here.
+-- Each distance method is measured once per location/source block in R.
+-- Geo neighbour distances and source buffer flags determine eligibility.
+-- Haversine distances determine weights; reuse both across fields and ranges.
 SELECT
   l.{locs_id_sql} AS {locs_id_sql},
   {sql_sums}

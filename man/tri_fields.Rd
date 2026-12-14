@@ -44,12 +44,16 @@ attribute is absent or empty, all columns except \code{YEAR}, \code{LONGITUDE}, 
 nonnumeric source values, and duplicate output names raise errors.
 
 Selected source values are extracted once. Repeated \code{C0} selections share
-one source column. SQL refers to distances as \code{d.distance} and source values
+one source column. SQL refers to weighting distances as \code{d.distance},
+neighbour distances as \code{d.neighbour_distance}, and source values
 as \code{s.c0_1}, \code{s.c0_2}, and so on, in first-appearance order among unique
 source-value fields. The caller supplies SQL parameter
 \verb{$1} for the threshold flag and \verb{$2} onward for the decay ranges in their
 supplied order. Each expression sums \code{C0 * exp(-3 * distance / decay_range)};
-thresholding includes distances equal to five times the range. SQL ignores
+thresholding includes neighbour distances equal to five times the range and
+checks the source buffer eligibility flags \code{s.in_range_1}, \code{s.in_range_2},
+and so on.
+SQL ignores
 missing source values and returns zero when no values contribute.
 
 This helper prepares source values and SQL text. It does not register views,

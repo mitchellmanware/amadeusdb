@@ -280,6 +280,128 @@ testthat::test_that("sedona_tri == calculate_tri; input CRSs", {
 })
 
 ################################################################################
+testthat::test_that("sedona_tri == calculate_tri; geo neighbour cutoffs", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_geo_cutoffs_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  df <- data.frame(
+    lon = c(-79, -79, -78.445), lat = c(36, 36.45, 36),
+    STACK_AIR_100 = c(2, 1e6, 2e6), STACK_AIR_200 = c(5, 7, 11)
+  )
+  from <- terra::vect(df, geom = c("lon", "lat"), crs = "EPSG:4269")
+  attr(from, "tri_year") <- 2018L
+  attr(from, "tri_target_fields") <- c("STACK_AIR_100", "STACK_AIR_200")
+  locs <- sf::st_as_sf(
+    data.frame(site_id = c("a", "b", "c"), df[c("lon", "lat")]),
+    coords = c("lon", "lat"), crs = 4269L
+  )
+  # ----------------------------------------------------------------------------
+  # Both disagreement directions occur around the 50 km neighbour cutoff.
+  geo <- terra::distance(from, from, method = "geo")
+  haversine <- terra::distance(from, from, method = "haversine")
+  testthat::expect_lt(geo[1, 2], 50000)
+  testthat::expect_gt(haversine[1, 2], 50000)
+  testthat::expect_gt(geo[1, 3], 50000)
+  testthat::expect_lt(haversine[1, 3], 50000)
+  pairs <- amadeusdb:::tri_distances(terra::vect(locs), from, 1:3, 1:3, 50000)
+  testthat::expect_equal(
+    unname(as.matrix(pairs[c("loc_row", "source_row")])),
+    unname(terra::nearby(
+      terra::vect(locs), from, distance = 50000, method = "geo"
+    ))
+  )
+  # ----------------------------------------------------------------------------
+  testthat::local_mocked_bindings(
+    process_tri = function(...) from, .package = "amadeus"
+  )
+  for (threshold in c(TRUE, FALSE)) {
+    expected <- suppressMessages(amadeus::calculate_tri(
+      from = from, locs = locs, decay_range = c(10000L, 20000L),
+      use_threshold = threshold
+    ))
+    expected <- as.data.frame(expected[order(expected$site_id), ])
+    names(expected)[names(expected) == "time"] <- "year"
+    rownames(expected) <- NULL
+    actual <- tri_test_collect(tri_test_run(
+      file.path(output, as.character(threshold)), locs = locs,
+      decay_range = c(10000L, 20000L), use_threshold = threshold
+    ))
+    testthat::expect_equal(actual, expected[names(actual)], tolerance = 1e-10)
+  }
+})
+
+################################################################################
+testthat::test_that("sedona_tri == calculate_tri; polygon neighbours", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_polygon_selection_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  square <- function(radius) {
+    cbind(
+      500000 + c(-radius, radius, radius, -radius, -radius),
+      4000000 + c(-radius, -radius, radius, radius, -radius)
+    )
+  }
+  hole <- sf::st_polygon(list(square(10000), square(6000)[5:1, ]))
+  anchor <- sf::st_polygon(list(square(100)))
+  cases <- list(
+    hole = sf::st_sf(site_id = "a", geometry = sf::st_sfc(hole, crs = 32617)),
+    global = sf::st_sf(
+      site_id = c("a", "b"), geometry = sf::st_sfc(hole, anchor, crs = 32617)
+    )
+  )
+  from <- terra::vect(
+    data.frame(
+      x = c(500000, 504500), y = 4000000,
+      STACK_AIR_100 = c(2e6, 3), STACK_AIR_200 = c(5e6, 7)
+    ),
+    geom = c("x", "y"), crs = "EPSG:32617"
+  )
+  attr(from, "tri_year") <- 2018L
+  attr(from, "tri_target_fields") <- c("STACK_AIR_100", "STACK_AIR_200")
+  testthat::local_mocked_bindings(
+    process_tri = function(...) from, .package = "amadeus"
+  )
+  # ----------------------------------------------------------------------------
+  # Separate location blocks must still share the full-location source buffers.
+  split_blocks <- amadeusdb::batch_split
+  testthat::local_mocked_bindings(
+    batch_split = function(df, batch) {
+      if (inherits(df, "sf")) {
+        as.list(seq_len(nrow(df)))
+      } else {
+        split_blocks(df, batch)
+      }
+    },
+    .package = "amadeusdb"
+  )
+  outputs <- list()
+  for (case in names(cases)) {
+    expected <- suppressMessages(amadeus::calculate_tri(
+      from = from, locs = cases[[case]], decay_range = c(1000L, 2000L)
+    ))
+    expected <- as.data.frame(expected[order(expected$site_id), ])
+    names(expected)[names(expected) == "time"] <- "year"
+    rownames(expected) <- NULL
+    actual <- tri_test_collect(tri_test_run(
+      file.path(output, case), locs = cases[[case]],
+      decay_range = c(1000L, 2000L)
+    ))
+    testthat::expect_equal(actual, expected[names(actual)], tolerance = 1e-10)
+    outputs[[case]] <- actual
+  }
+  # ----------------------------------------------------------------------------
+  # The central source is excluded by the hole's 5 km buffer. The second
+  # location admits it globally, while weights still use the 6 km geometry gap.
+  testthat::expect_equal(
+    outputs$hole$STACK_AIR_100_01000, 3 * exp(-4.5), tolerance = 1e-10
+  )
+  testthat::expect_equal(
+    outputs$global$STACK_AIR_100_01000[1],
+    2e6 * exp(-18) + 3 * exp(-4.5), tolerance = 1e-10
+  )
+})
+
+################################################################################
 testthat::test_that("sedona_tri; non-air fields have range suffixes", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_water_")
@@ -400,10 +522,14 @@ testthat::test_that("sedona_tri; reuse setup across years and blocks", {
   split_blocks <- amadeusdb::batch_split
   distances <- amadeusdb:::tri_distances
   project <- terra::project
+  distance <- terra::distance
+  buffer <- terra::buffer
   templates <- character(0)
   location_splits <- 0L
   distance_calls <- 0L
   projection_calls <- 0L
+  distance_methods <- character(0)
+  buffer_calls <- 0L
   # ----------------------------------------------------------------------------
   testthat::local_mocked_bindings(
     read_sql = function(file) {
@@ -425,6 +551,14 @@ testthat::test_that("sedona_tri; reuse setup across years and blocks", {
       projection_calls <<- projection_calls + 1L
       project(...)
     },
+    distance = function(..., method) {
+      distance_methods <<- c(distance_methods, method)
+      distance(..., method = method)
+    },
+    buffer = function(...) {
+      buffer_calls <<- buffer_calls + 1L
+      buffer(...)
+    },
     .package = "terra"
   )
   # ----------------------------------------------------------------------------
@@ -441,6 +575,10 @@ testthat::test_that("sedona_tri; reuse setup across years and blocks", {
   testthat::expect_identical(location_splits, 1L)
   testthat::expect_identical(projection_calls, 0L)
   testthat::expect_identical(distance_calls, 6L)
+  testthat::expect_identical(sort(distance_methods), sort(rep(
+    c("geo", "haversine"), 6L
+  )))
+  testthat::expect_identical(buffer_calls, 4L)
   testthat::expect_identical(
     sort(templates),
     sort(c("sedona_tri.sql", "sedona_tri_year.sql", "sedona_tri_empty.sql"))
@@ -530,9 +668,24 @@ testthat::test_that("tri_distances; ordering and inclusive thresholds", {
     data.frame(
       loc_row = c(11L, 11L, 12L),
       source_row = c(21L, 22L, 22L),
-      distance = c(0, 5, 5)
+      distance = c(0, 5, 5),
+      neighbour_distance = c(0, 5, 5)
     )
   )
+  # ----------------------------------------------------------------------------
+  # Without thresholding only the weighting distance method is needed.
+  distance <- terra::distance
+  methods <- character(0)
+  testthat::local_mocked_bindings(
+    distance = function(..., method) {
+      methods <<- c(methods, method)
+      distance(..., method = method)
+    },
+    .package = "terra"
+  )
+  all_pairs <- amadeusdb:::tri_distances(locs, from, 11:12, 21:23, Inf)
+  testthat::expect_identical(methods, "haversine")
+  testthat::expect_equal(nrow(all_pairs), 6L)
 })
 
 ################################################################################
@@ -565,10 +718,17 @@ testthat::test_that("sedona_tri; SQL formula, cutoff, and missing C0", {
       data.frame(
         loc_row = 1L,
         source_row = 1:4,
-        distance = c(0, 1000, 5000, 5001)
+        distance = c(0, 1000, 5000, 5001),
+        neighbour_distance = c(0, 1000, 5001, 5000)
       )
     },
     .package = "amadeusdb"
+  )
+  # ----------------------------------------------------------------------------
+  # Isolate SQL cutoffs from the source geometry prefilter in this formula test.
+  testthat::local_mocked_bindings(
+    is.related = function(x, ...) rep(TRUE, nrow(x)),
+    .package = "terra"
   )
   # ----------------------------------------------------------------------------
   for (threshold in c(TRUE, FALSE)) {
@@ -584,7 +744,7 @@ testthat::test_that("sedona_tri; SQL formula, cutoff, and missing C0", {
       # ------------------------------------------------------------------------
       d <- c(0, 1000, 5000, 5001)
       # ------------------------------------------------------------------------
-      keep <- !threshold | d <= 5 * r
+      keep <- !threshold | c(0, 1000, 5001, 5000) <= 5 * r
       # ------------------------------------------------------------------------
       expected <- sum(c(2, 3, 4, 1e6)[keep] * exp(-3 * d[keep] / r))
       # ------------------------------------------------------------------------
@@ -683,11 +843,14 @@ testthat::test_that("sedona_tri; block indices and totals", {
     tri_distances = function(locs, from, loc_rows, source_rows, ...) {
       dimensions[[length(dimensions) + 1L]] <<- c(nrow(locs), nrow(from))
       data.frame(
-        loc_row = loc_rows[1], source_row = source_rows[1], distance = 0
+        loc_row = loc_rows[1], source_row = source_rows[1],
+        distance = 0, neighbour_distance = 0
       )
     },
     .package = "amadeusdb"
   )
+  locs <- source_locs[rep(1L, 1001L), ]
+  locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
   df <- tri_test_collect(tri_test_run(
     file.path(output, "both"), locs = locs, decay_range = 1000L
   ))
