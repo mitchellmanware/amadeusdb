@@ -46,6 +46,10 @@
 #' field and decay range. When thresholding, pairs beyond the largest cutoff
 #' are discarded; SQL applies the individual cutoffs and sums contributions.
 #' No full location-by-source distance matrix is retained.
+#' Location blocks, SQL templates, and query parameters are prepared once per
+#' call. Projected location blocks are prepared once per distinct source CRS.
+#' Source values are extracted once per year, and each source geometry block
+#' is sliced once before pairing it with the location blocks.
 #'
 #' Points, polygons, and multipolygons are supported. Distances are to the
 #' supplied geometry, not its centroid. Locations without contributing
@@ -54,10 +58,11 @@
 #' non-air columns currently returned by `calculate_tri()` for multiple ranges.
 #'
 #' Output files are named `tri_<first_year>_<last_year>.parquet`. Existing
-#' batches are skipped before source processing. Use a new output directory
-#' when changing locations or calculation arguments. Within a batch, fields
-#' absent from a reporting year are filled with zero. Different batches may
-#' have different chemical/industry columns when source coverage changes.
+#' batches are skipped before source processing. All returned batches use the
+#' union of their chemical/industry columns, with fields absent from a reporting
+#' year filled with zero. Existing batches are rewritten only when their columns
+#' need alignment; their source values and distances are not recalculated.
+#' Use a new output directory when changing locations or calculation arguments.
 #'
 #' @return Invisibly, absolute Parquet paths, including skipped batches.
 #'   Each file contains `locs_id`, integer reporting `year`, and numeric
@@ -85,7 +90,7 @@ sedona_tri <- function(
   locs,
   locs_id = "site_id",
   decay_range = c(1000L, 10000L, 50000L),
-  C0 = NULL,
+  C0 = NULL, # nolint: object_name_linter
   use_threshold = TRUE,
   variables = "STACK_AIR",
   chemical = NULL,
@@ -172,17 +177,40 @@ sedona_tri <- function(
   # Check outputs before reading CSV contents or registering database views.
   lgl_skip <- vapply(chr_parquet, amadeusdb::batch_skip, logical(1))
   if (all(lgl_skip)) {
+    tri_align_batches(chr_parquet, locs_id)
     return(invisible(chr_parquet))
   }
   # ----------------------------------------------------------------------------
   # Identify which batches need execution.
   int_pending <- which(!lgl_skip)
+  int_nbatch <- length(list_batch)
   # ----------------------------------------------------------------------------
   # Keep user identifiers separate from internal row indices.
   locs_id_sql <- amadeusdb::quote_sql(locs_id)
   chr_row <- make.unique(c(locs_id, "tri_locs_row"))[2]
   sf_register <- sf_locs[, locs_id, drop = FALSE]
   sf_register[[chr_row]] <- seq_len(nrow(sf_locs))
+  # ----------------------------------------------------------------------------
+  # Prepare invariant geometry, block indices, parameters, and SQL templates.
+  vect_locations <- terra::vect(sf_locs)
+  list_locs <- amadeusdb::batch_split(sf_register, 1000L)
+  int_locs <- seq_along(list_locs)
+  chr_locs_crs <- character(0)
+  list_vect_locs <- list()
+  dbl_threshold <- if (use_threshold) 5 * max(decay_range) else Inf
+  list_params <- c(list(as.integer(use_threshold)), as.list(decay_range))
+  list_sql <- lapply(
+    c(
+      parts = "sedona_tri.sql",
+      annual = "sedona_tri_year.sql",
+      empty = "sedona_tri_empty.sql"
+    ),
+    read_sql
+  )
+  list_sql_args <- list(
+    locs_id_sql = locs_id_sql,
+    locs_row_sql = amadeusdb::quote_sql(chr_row)
+  )
   # ----------------------------------------------------------------------------
   # Initiate database cleanup upon exit.
   chr_views <- character(0)
@@ -194,7 +222,7 @@ sedona_tri <- function(
   # ----------------------------------------------------------------------------
   for (b in int_pending) {
     # --------------------------------------------------------------------------
-    message("Processing batch ", b, "/", length(list_batch))
+    message("Processing batch ", b, "/", int_nbatch)
     # --------------------------------------------------------------------------
     # Extract batch years, set database names, and initiate year batch list.
     int_yearsbatch <- df_years$time[list_batch[[b]]]
@@ -202,7 +230,7 @@ sedona_tri <- function(
     list_columns <- vector("list", length(int_yearsbatch))
     for (i in seq_along(int_yearsbatch)) {
       # ------------------------------------------------------------------------
-      # Import TRI data with core `amadeus`` function.
+      # Import TRI data with core `amadeus` function.
       from <- amadeus::process_tri(
         path = input,
         year = int_yearsbatch[i],
@@ -216,11 +244,10 @@ sedona_tri <- function(
       if (locs_id %in% chr_columns || "year" %in% chr_columns) {
         stop("TRI output columns must differ from location and time keys.")
       }
-      list_columns[[i]] <- chr_columns
-      # --------------------------------------------------------------------------
+      list_columns[[i]] <- list_fields$columns_sql
+      # ------------------------------------------------------------------------
       # Store each C0 vector once, separate from the shared distance table.
-      df_source <- as.data.frame(from)[, list_fields$c0, drop = FALSE]
-      names(df_source) <- paste0("c0_", seq_along(list_fields$c0))
+      df_source <- list_fields$source
       df_source$source_row <- seq_len(nrow(from))
       sedonadb::sd_to_view(
         sedonadb::as_sedonadb_dataframe(df_source),
@@ -228,30 +255,34 @@ sedona_tri <- function(
         overwrite = TRUE
       )
       chr_views <- unique(c(chr_views, "db_tri"))
-      vect_locs <- terra::project(terra::vect(sf_locs), terra::crs(from))
-      sql_tri <- amadeusdb::glue_sql(
-        "sedona_tri.sql",
-        list(
-          locs_id_sql = locs_id_sql,
-          locs_row_sql = amadeusdb::quote_sql(chr_row),
-          sql_sums = list_fields$sql
+      # ------------------------------------------------------------------------
+      # Reproject and slice locations once per distinct source CRS.
+      chr_source_crs <- terra::crs(from)
+      int_crs <- match(chr_source_crs, chr_locs_crs)
+      if (is.na(int_crs)) {
+        vect_locs <- terra::project(vect_locations, chr_source_crs)
+        chr_locs_crs <- c(chr_locs_crs, chr_source_crs)
+        int_crs <- length(chr_locs_crs)
+        list_vect_locs[[int_crs]] <- lapply(
+          list_locs,
+          function(l) vect_locs[l, ]
         )
-      )
-      list_locs <- amadeusdb::batch_split(
-        data.frame(row = seq_len(nrow(sf_locs))),
-        1000L
-      )
+      }
+      list_year_locs <- list_vect_locs[[int_crs]]
+      list_sql_args$sql_sums <- list_fields$sql
+      sql_tri <- glue::glue_data(list_sql$parts, .x = list_sql_args)
       list_sources <- amadeusdb::batch_split(df_source, 1000L)
       chr_parts <- character(0)
-      for (l in list_locs) {
-        for (s in list_sources) {
+      for (s in list_sources) {
+        vect_source <- from[s, ]
+        for (l in int_locs) {
           # One distance calculation per block, shared across fields/ranges.
           df_distance <- tri_distances(
-            vect_locs[l, ],
-            from[s, ],
-            l,
+            list_year_locs[[l]],
+            vect_source,
+            list_locs[[l]],
             s,
-            if (use_threshold) 5 * max(decay_range) else Inf
+            dbl_threshold
           )
           if (!nrow(df_distance)) {
             next
@@ -265,7 +296,7 @@ sedona_tri <- function(
           chr_part <- sprintf("db_tri_part_%06d", length(chr_parts) + 1L)
           chr_views <- amadeusdb::compute_view(
             sql_tri,
-            params = c(list(as.integer(use_threshold)), as.list(decay_range)),
+            params = list_params,
             view = chr_part,
             all = chr_views
           )
@@ -274,43 +305,23 @@ sedona_tri <- function(
       }
       # ------------------------------------------------------------------------
       # Retain every location, including locations with no neighbours.
-      sql_columns <- amadeusdb::quote_sql(chr_columns)
-      sql_totals <- paste0(
-        "COALESCE(SUM(p.",
-        sql_columns,
-        "), 0.0) AS ",
-        sql_columns,
-        collapse = ", "
-      )
+      sql_columns <- list_fields$columns_sql
       if (length(chr_parts)) {
-        sql_parts <- paste(
+        list_sql_args$sql_totals <- paste0(
+          "COALESCE(SUM(p.",
+          sql_columns,
+          "), 0.0) AS ",
+          sql_columns,
+          collapse = ", "
+        )
+        list_sql_args$sql_parts <- paste(
           paste0("SELECT * FROM ", chr_parts),
           collapse = " UNION ALL "
         )
-        sql_year <- paste0(
-          "SELECT l.",
-          locs_id_sql,
-          ", CAST($1 AS INTEGER) AS year, ",
-          sql_totals,
-          " FROM (SELECT DISTINCT ",
-          locs_id_sql,
-          " FROM db_locs) l LEFT JOIN (",
-          sql_parts,
-          ") p ON l.",
-          locs_id_sql,
-          " IS NOT DISTINCT FROM p.",
-          locs_id_sql,
-          " GROUP BY l.",
-          locs_id_sql
-        )
+        sql_year <- glue::glue_data(list_sql$annual, .x = list_sql_args)
       } else {
-        sql_year <- paste0(
-          "SELECT DISTINCT ",
-          locs_id_sql,
-          ", CAST($1 AS INTEGER) AS year, ",
-          paste0("CAST(0 AS DOUBLE) AS ", sql_columns, collapse = ", "),
-          " FROM db_locs"
-        )
+        list_sql_args$sql_columns <- tri_fill_columns(sql_columns)
+        sql_year <- glue::glue_data(list_sql$empty, .x = list_sql_args)
       }
       chr_views <- amadeusdb::compute_view(
         sql_year,
@@ -322,22 +333,19 @@ sedona_tri <- function(
     }
     # --------------------------------------------------------------------------
     # Align yearly schemas when chemicals or industries vary within a batch.
-    chr_columns <- unique(unlist(list_columns, use.names = FALSE))
+    sql_columns <- unique(unlist(list_columns, use.names = FALSE))
     for (i in seq_along(chr_annual)) {
-      chr_missing <- setdiff(chr_columns, list_columns[[i]])
-      if (length(chr_missing)) {
+      if (!all(sql_columns %in% list_columns[[i]])) {
         sql_fill <- paste0(
-          "SELECT *, ",
-          paste0(
-            "CAST(0 AS DOUBLE) AS ",
-            amadeusdb::quote_sql(chr_missing),
-            collapse = ", "
-          ),
+          "SELECT ",
+          locs_id_sql,
+          ", year, ",
+          tri_fill_columns(sql_columns, list_columns[[i]]),
           " FROM ",
           chr_annual[i]
         )
         # ----------------------------------------------------------------------
-        # Compute the spatial join.
+        # Materialize the aligned yearly columns.
         chr_views <- amadeusdb::compute_view(
           sql_fill,
           list(),
@@ -351,25 +359,197 @@ sedona_tri <- function(
     amadeusdb::batch_write(
       locs_id = locs_id_sql,
       time_id = "year",
-      columns = paste(amadeusdb::quote_sql(chr_columns), collapse = ", "),
+      columns = paste(sql_columns, collapse = ", "),
       views = chr_annual,
       parquet = chr_parquet[b],
       single = TRUE
     )
     # --------------------------------------------------------------------------
-    # Remove hourly views now represented by the registered batch.
+    # Remove yearly views now represented by the written batch.
     chr_views <- amadeusdb::batch_drop(chr_views, chr_annual)
   }
+  # ----------------------------------------------------------------------------
+  # Align all returned batches, including outputs from an earlier run.
+  tri_align_batches(chr_parquet, locs_id)
   # ----------------------------------------------------------------------------
   # Return parquet file out paths.
   invisible(chr_parquet)
 }
 
 ################################################################################
-# Resolve calculate_tri() target/C0 semantics and build all SQL aggregates.
+#' Align the schemas of annual TRI Parquet batches
+#'
+#' @description
+#' Give all supplied TRI batches the same columns by filling absent covariates
+#' with zero and arranging columns consistently. Reuse existing covariate values
+#' without processing source files or recalculating distances.
+#'
+#' @param paths character. Paths to existing single-file Parquet batches from
+#'   [sedona_tri()], including batches skipped during a resumed run.
+#' @param locs_id character(1). Unquoted location identifier column name.
+#'
+#' @details
+#' Read each schema separately, then form the union of covariate names in
+#' first-appearance order. The common schema starts with `locs_id` and `year`.
+#' Existing columns retain their values and types; missing covariates are added
+#' as SQL `DOUBLE` zeros. Existing missing values are not replaced. The caller
+#' must supply compatible key and covariate types; this helper aligns column
+#' names and order, not conflicting types or calculation arguments.
+#'
+#' Batches already matching the common schema are left unchanged. Each changed
+#' batch is written to a temporary file in the same directory and replaces its
+#' original only after writing succeeds. Replacements occur one file at a time;
+#' a later failure does not roll back earlier successful replacements. Temporary
+#' files and registered views are cleaned on exit.
+#'
+#' Each file is registered once, and that view serves both schema inspection
+#' and any rewrite. Only column names are collected into R; covariate rows
+#' remain in SedonaDB. Uses the default context and reserves view names
+#' prefixed with `db_tri_batch_`.
+#' Fewer than two paths are returned immediately without reading any files.
+#'
+#' @return Invisibly, the supplied character vector of Parquet paths. Files may
+#'   have been replaced to align their schemas.
+#' @seealso [sedona_tri()], [batch_read()], [view_schema()], [batch_write()]
+#' @keywords internal
+tri_align_batches <- function(
+  paths,
+  locs_id
+) {
+  if (length(paths) < 2L) {
+    return(invisible(paths))
+  }
+  # ----------------------------------------------------------------------------
+  # Inspect files separately because their schemas may not yet be compatible.
+  chr_views <- character(0)
+  chr_temporary <- character(0)
+  on.exit(amadeusdb::cleanup_views(chr_views), add = TRUE)
+  on.exit(unlink(chr_temporary), add = TRUE)
+  int_paths <- seq_along(paths)
+  chr_batches <- sprintf("db_tri_batch_%06d", int_paths)
+  list_columns <- vector("list", length(paths))
+  for (i in int_paths) {
+    chr_views <- amadeusdb::batch_read(paths[i], chr_batches[i], chr_views)
+    list_columns[[i]] <- amadeusdb::view_schema(chr_batches[i])
+  }
+  chr_columns <- setdiff(
+    unique(unlist(list_columns, use.names = FALSE)),
+    c(locs_id, "year")
+  )
+  chr_schema <- c(locs_id, "year", chr_columns)
+  locs_id_sql <- amadeusdb::quote_sql(locs_id)
+  sql_columns <- amadeusdb::quote_sql(chr_columns)
+  # ----------------------------------------------------------------------------
+  # Write replacements beside their originals and replace only after success.
+  for (i in int_paths) {
+    if (identical(list_columns[[i]], chr_schema)) {
+      chr_views <- amadeusdb::batch_drop(chr_views, chr_batches[i])
+      next
+    }
+    sql_select <- tri_fill_columns(
+      sql_columns,
+      sql_columns[chr_columns %in% list_columns[[i]]]
+    )
+    chr_path <- tempfile(
+      pattern = ".tri_schema_",
+      tmpdir = dirname(paths[i]),
+      fileext = ".parquet"
+    )
+    chr_temporary <- c(chr_temporary, chr_path)
+    amadeusdb::batch_write(
+      locs_id = locs_id_sql,
+      time_id = "year",
+      columns = sql_select,
+      views = chr_batches[i],
+      parquet = chr_path,
+      single = TRUE
+    )
+    chr_views <- amadeusdb::batch_drop(chr_views, chr_batches[i])
+    if (!file.rename(chr_path, paths[i])) {
+      stop("Could not replace TRI batch after schema alignment: ", paths[i])
+    }
+  }
+  invisible(paths)
+}
+
+################################################################################
+#' Build a TRI column selection with zeros for absent fields
+#'
+#' @description
+#' Select available covariates and substitute SQL `DOUBLE` zeros for absent
+#' covariates, preserving the requested column order.
+#'
+#' @param columns character. Target SQL column identifiers, already quoted by
+#'   [quote_sql()]. Callers can prepare this vector once for a common schema.
+#' @param available character. Already-quoted identifiers available in the
+#'   source view. Defaults to an empty vector to generate zeros for all targets.
+#'
+#' @return Character(1) containing comma-separated SQL selection expressions.
+#'   Existing columns are selected unchanged; absent columns receive zero with
+#'   the corresponding target alias. No query is executed or input validated.
+#' @seealso [sedona_tri()], [tri_align_batches()], [quote_sql()]
+#' @keywords internal
+tri_fill_columns <- function(
+  columns,
+  available = character(0)
+) {
+  lgl_missing <- !columns %in% available
+  columns[lgl_missing] <- paste0("CAST(0 AS DOUBLE) AS ", columns[lgl_missing])
+  paste(columns, collapse = ", ")
+}
+
+################################################################################
+#' Resolve TRI source fields and construct exponential-decay SQL aggregates
+#'
+#' @description
+#' Map target fields to source-value columns using the conventions of
+#' [amadeus::calculate_tri()], name each field/range combination, and build the
+#' SQL expressions used by [sedona_tri()].
+#'
+#' @param from SpatVector. One reporting year's TRI sources from
+#'   [amadeus::process_tri()]. Selected source-value columns must be numeric.
+#' @param C0 NULL or character. NULL uses each target field's own values and
+#'   warns when there is only one target. A single column name supplies every
+#'   target; otherwise supply one column name per target, in target-field order.
+#' @param decay_range numeric. Positive whole decay ranges in metres, already
+#'   validated, deduplicated, and ordered by [sedona_tri()].
+#'
+#' @details
+#' Target names come from the `tri_target_fields` attribute of `from`. If that
+#' attribute is absent or empty, all columns except `YEAR`, `LONGITUDE`, and
+#' `LATITUDE` are treated as targets. Empty targets, invalid source selections,
+#' nonnumeric source values, and duplicate output names raise errors.
+#'
+#' Selected source values are extracted once. Repeated `C0` selections share
+#' one source column. SQL refers to distances as `d.distance` and source values
+#' as `s.c0_1`, `s.c0_2`, and so on, in first-appearance order among unique
+#' source-value fields. The caller supplies SQL parameter
+#' `$1` for the threshold flag and `$2` onward for the decay ranges in their
+#' supplied order. Each expression sums `C0 * exp(-3 * distance / decay_range)`;
+#' thresholding includes distances equal to five times the range. SQL ignores
+#' missing source values and returns zero when no values contribute.
+#'
+#' This helper prepares source values and SQL text. It does not register views,
+#' calculate distances, or execute the aggregates.
+#'
+#' @return A named list with five components:
+#' \describe{
+#'   \item{c0}{Character vector of source-value column names, one per target.
+#'     A scalar `C0` is repeated to match the targets.}
+#'   \item{columns}{Character vector of output names formatted as
+#'     `sprintf("%s_%05d", target_field, decay_range)`, with targets varying
+#'     fastest within each range.}
+#'   \item{columns_sql}{The same output names, already quoted for SQL reuse.}
+#'   \item{source}{Data frame containing each distinct selected source-value
+#'     column once, named `c0_1`, `c0_2`, and so on to match the SQL.}
+#'   \item{sql}{Character(1) containing comma-separated SQL aggregates with
+#'     quoted output aliases, in the same order as `columns`.}
+#' }
+#' @seealso [sedona_tri()], [tri_distances()], [amadeus::calculate_tri()]
+#' @keywords internal
 tri_fields <- function(
   from,
-  C0,
+  C0, # nolint: object_name_linter
   decay_range
 ) {
   chr_fields <- attr(from, "tri_target_fields")
@@ -396,10 +576,13 @@ tri_fields <- function(
     }
     chr_c0 <- rep(C0, length.out = length(chr_fields))
   }
-  df_values <- as.data.frame(from)[, chr_c0, drop = FALSE]
+  chr_unique <- unique(chr_c0)
+  df_values <- as.data.frame(from)[, chr_unique, drop = FALSE]
   if (!all(vapply(df_values, is.numeric, logical(1)))) {
     stop("TRI source-value columns selected by `C0` must be numeric.")
   }
+  names(df_values) <- paste0("c0_", seq_along(chr_unique))
+  int_c0 <- match(chr_c0, chr_unique)
   df_terms <- expand.grid(
     field = seq_along(chr_fields),
     range = seq_along(decay_range)
@@ -410,26 +593,63 @@ tri_fields <- function(
     decay_range[df_terms$range]
   )
   checkmate::assert_character(chr_columns, unique = TRUE)
+  sql_columns <- amadeusdb::quote_sql(chr_columns)
   chr_parameter <- paste0("CAST($", df_terms$range + 1L, " AS DOUBLE)")
   chr_sql <- paste0(
     "COALESCE(SUM(CASE WHEN NOT CAST($1 AS BOOLEAN) OR d.distance <= 5 * ",
     chr_parameter,
     " THEN s.c0_",
-    df_terms$field,
+    int_c0[df_terms$field],
     " * EXP(-3.0 * d.distance / ",
     chr_parameter,
     ") ELSE 0.0 END), 0.0) AS ",
-    amadeusdb::quote_sql(chr_columns)
+    sql_columns
   )
   list(
     c0 = chr_c0,
     columns = chr_columns,
+    columns_sql = sql_columns,
+    source = df_values,
     sql = paste(chr_sql, collapse = ",\n")
   )
 }
 
 ################################################################################
-# Return a bounded block of distances, with stable global row indices.
+#' Calculate one block of TRI location-to-source distances
+#'
+#' @description
+#' Measure every location/source pair in the supplied blocks once with
+#' [terra::distance()], retain finite distances within an inclusive cutoff,
+#' and attach the corresponding full-table row indices.
+#'
+#' @param locs SpatVector. A nonempty block of extraction geometries, already
+#'   transformed to the CRS of `from`.
+#' @param from SpatVector. A nonempty block of TRI source points.
+#' @param loc_rows integer. Full location-table row indices corresponding to
+#'   the rows of `locs`, in the same order and of length `nrow(locs)`.
+#' @param source_rows integer. Full source-table row indices corresponding to
+#'   the rows of `from`, in the same order and of length `nrow(from)`.
+#' @param threshold numeric(1). Inclusive maximum distance in metres. Use `Inf`
+#'   to retain all finite distances. [sedona_tri()] supplies five times the
+#'   largest decay range when thresholding is enabled.
+#'
+#' @details
+#' Locations vary fastest within each source, matching the column-major order
+#' of the distance matrix. Each retained row identifies one pair; repeated
+#' location identifiers are not aggregated here. Nonfinite distances and pairs
+#' beyond `threshold` are discarded. A block with no retained pairs returns
+#' a zero-row data frame with the same three columns.
+#'
+#' The caller limits block dimensions, checks the row-index correspondence,
+#' and prepares compatible coordinate systems. This helper does not split
+#' inputs or transform geometries. [sedona_tri()] uses blocks of at most
+#' 1,000 locations by 1,000 sources, then reuses each distance for every target
+#' field and decay range; SQL applies the cutoff for each individual range.
+#'
+#' @return A data frame with `loc_row` and `source_row` containing the supplied
+#'   full-table indices, and numeric `distance` in metres.
+#' @seealso [sedona_tri()], [tri_fields()], [terra::distance()]
+#' @keywords internal
 tri_distances <- function(
   locs,
   from,

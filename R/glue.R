@@ -53,18 +53,29 @@ glue_sql <- function(
   args
 ) {
   glue::glue_data(
-    paste(
-      readLines(
-        system.file(
-          "sql",
-          file,
-          package = "amadeusdb",
-          mustWork = TRUE
-        ),
-        warn = FALSE
-      ),
-      collapse = "\n"
-    ),
+    read_sql(file),
     .x = args
+  )
+}
+
+################################################################################
+#' Read a packaged SQL template for reuse
+#'
+#' @description
+#' Read a SQL template without interpolation so callers can reuse its text
+#' across iterations with [glue::glue_data()].
+#'
+#' @param file character(1). Filename under the package's `sql` directory.
+#' @return Character(1) containing the template with newline-separated lines.
+#'   An error is raised if the template cannot be found.
+#' @seealso [glue_sql()], [sedona_tri()]
+#' @keywords internal
+read_sql <- function(file) {
+  paste(
+    readLines(
+      system.file("sql", file, package = "amadeusdb", mustWork = TRUE),
+      warn = FALSE
+    ),
+    collapse = "\n"
   )
 }

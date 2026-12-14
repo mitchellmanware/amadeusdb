@@ -320,6 +320,134 @@ testthat::test_that("sedona_tri; reuse distances across fields and ranges", {
 })
 
 ################################################################################
+testthat::test_that("sedona_tri; reuse setup across years and blocks", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_setup_reuse_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  sources <- lapply(2018:2020, function(year) {
+    amadeus::process_tri(
+      testthat::test_path("..", "testdata", "tri"),
+      year = year,
+      variables = c("STACK_AIR", "FUGITIVE_AIR")
+    )
+  })
+  testthat::local_mocked_bindings(
+    process_tri = function(..., year) sources[[year - 2017L]],
+    .package = "amadeus"
+  )
+  # ----------------------------------------------------------------------------
+  read_template <- amadeusdb:::read_sql
+  split_blocks <- amadeusdb::batch_split
+  distances <- amadeusdb:::tri_distances
+  project <- terra::project
+  templates <- character(0)
+  location_splits <- 0L
+  distance_calls <- 0L
+  projection_calls <- 0L
+  # ----------------------------------------------------------------------------
+  testthat::local_mocked_bindings(
+    read_sql = function(file) {
+      templates <<- c(templates, file)
+      read_template(file)
+    },
+    batch_split = function(df, batch) {
+      if (inherits(df, "sf")) location_splits <<- location_splits + 1L
+      split_blocks(df, batch)
+    },
+    tri_distances = function(...) {
+      distance_calls <<- distance_calls + 1L
+      distances(...)
+    },
+    .package = "amadeusdb"
+  )
+  testthat::local_mocked_bindings(
+    project = function(...) {
+      projection_calls <<- projection_calls + 1L
+      project(...)
+    },
+    .package = "terra"
+  )
+  # ----------------------------------------------------------------------------
+  locs <- tri_test_locs("data.frame")[rep(1L, 1001L), ]
+  locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
+  paths <- tri_test_run(
+    output,
+    year = 2018:2020,
+    locs = locs,
+    variables = c("STACK_AIR", "FUGITIVE_AIR"),
+    decay_range = c(1000L, 1500L, 10000L, 50000L)
+  )
+  # ----------------------------------------------------------------------------
+  testthat::expect_identical(location_splits, 1L)
+  testthat::expect_identical(projection_calls, 1L)
+  testthat::expect_identical(distance_calls, 6L)
+  testthat::expect_identical(
+    sort(templates),
+    sort(c("sedona_tri.sql", "sedona_tri_year.sql", "sedona_tri_empty.sql"))
+  )
+  testthat::expect_equal(dim(tri_test_collect(paths)), c(3003L, 18L))
+  # ----------------------------------------------------------------------------
+  # Multiple targets using one C0 share a single extracted source-value column.
+  fields <- amadeusdb:::tri_fields(sources[[1]], "STACK_AIR_100", 1000L)
+  testthat::expect_identical(names(fields$source), "c0_1")
+  testthat::expect_equal(
+    fields$source$c0_1, as.data.frame(sources[[1]])$STACK_AIR_100
+  )
+})
+
+################################################################################
+testthat::test_that("sedona_tri; reuse projected locations per source CRS", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_crs_reuse_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  from <- amadeus::process_tri(
+    testthat::test_path("..", "testdata", "tri"), year = 2018L
+  )
+  sources <- lapply(2018:2020, function(year) {
+    source <- if (year == 2019L) terra::project(from, "EPSG:32617") else from
+    source$YEAR <- year
+    attr(source, "tri_year") <- year
+    attr(source, "tri_target_fields") <- attr(from, "tri_target_fields")
+    source
+  })
+  testthat::local_mocked_bindings(
+    process_tri = function(..., year) sources[[year - 2017L]],
+    .package = "amadeus"
+  )
+  # ----------------------------------------------------------------------------
+  project <- terra::project
+  projection_calls <- 0L
+  testthat::local_mocked_bindings(
+    project = function(...) {
+      projection_calls <<- projection_calls + 1L
+      project(...)
+    },
+    .package = "terra"
+  )
+  # ----------------------------------------------------------------------------
+  ranges <- c(1000L, 10000L)
+  actual <- tri_test_collect(tri_test_run(
+    output, year = 2018:2020, decay_range = ranges, use_threshold = FALSE
+  ))
+  testthat::expect_identical(projection_calls, 2L)
+  # ----------------------------------------------------------------------------
+  for (i in seq_along(sources)) {
+    expected <- suppressMessages(amadeus::calculate_tri(
+      from = sources[[i]], locs = tri_test_locs(),
+      decay_range = ranges, use_threshold = FALSE
+    ))
+    expected <- as.data.frame(expected[order(expected$site_id), ])
+    names(expected)[names(expected) == "time"] <- "year"
+    rownames(expected) <- NULL
+    yearly <- actual[actual$year == 2017L + i, ]
+    rownames(yearly) <- NULL
+    testthat::expect_equal(yearly, expected[names(yearly)], tolerance = 1e-10)
+  }
+})
+
+################################################################################
 testthat::test_that("tri_distances; ordering and inclusive thresholds", {
   # ----------------------------------------------------------------------------
   locs <- terra::vect(
@@ -482,10 +610,68 @@ testthat::test_that("sedona_tri; block indices and totals", {
   testthat::expect_equal(dimensions, list(c(1L, 1000L), c(1L, 1L)))
   # ----------------------------------------------------------------------------
   testthat::expect_equal(as.numeric(df[, -(1:2)]), 1001 * as.numeric(expected))
+  # ----------------------------------------------------------------------------
+  # Exercise both block axes, retaining one known pair per block.
+  dimensions <- list()
+  from[nrow(from), "STACK_AIR_100"] <- 2 * expected$STACK_AIR_100
+  testthat::local_mocked_bindings(
+    tri_distances = function(locs, from, loc_rows, source_rows, ...) {
+      dimensions[[length(dimensions) + 1L]] <<- c(nrow(locs), nrow(from))
+      data.frame(
+        loc_row = loc_rows[1], source_row = source_rows[1], distance = 0
+      )
+    },
+    .package = "amadeusdb"
+  )
+  df <- tri_test_collect(tri_test_run(
+    file.path(output, "both"), locs = locs, decay_range = 1000L
+  ))
+  # ----------------------------------------------------------------------------
+  testthat::expect_equal(
+    dimensions,
+    list(c(1000L, 1000L), c(1L, 1000L), c(1000L, 1L), c(1L, 1L))
+  )
+  testthat::expect_equal(
+    df$STACK_AIR_100_01000[c(1, 1001)], rep(3 * expected$STACK_AIR_100, 2)
+  )
+  testthat::expect_true(all(df$STACK_AIR_100_01000[2:1000] == 0))
 })
 
 ################################################################################
 # Batching and location identifiers.
+################################################################################
+testthat::test_that("sedona_tri; schemas and values agree across batch sizes", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_schemas_")
+  # ----------------------------------------------------------------------------
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  testthat::expect_warning(
+    expected_paths <- tri_test_run(
+      file.path(output, "3"), year = 2018:2020, batch = 3L
+    ),
+    "only one TRI field"
+  )
+  # ----------------------------------------------------------------------------
+  expected <- tri_test_collect(expected_paths)
+  # ----------------------------------------------------------------------------
+  for (batch in 1:2) {
+    # --------------------------------------------------------------------------
+    testthat::expect_warning(
+      paths <- tri_test_run(
+        file.path(output, as.character(batch)), year = 2018:2020, batch = batch
+      ),
+      "only one TRI field"
+    )
+    # --------------------------------------------------------------------------
+    testthat::expect_equal(tri_test_collect(paths), expected, tolerance = 1e-10)
+    # --------------------------------------------------------------------------
+    for (path in paths) {
+      testthat::expect_identical(names(tri_test_collect(path)), names(expected))
+    }
+  }
+})
+
 ################################################################################
 testthat::test_that("sedona_tri; batches, changing yearly fields, and resume", {
   # ----------------------------------------------------------------------------
@@ -551,6 +737,127 @@ testthat::test_that("sedona_tri; batches, changing yearly fields, and resume", {
 })
 
 ################################################################################
+testthat::test_that("sedona_tri; resume adds new fields to existing batches", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_resume_schema_")
+  # ----------------------------------------------------------------------------
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  testthat::expect_warning(
+    existing <- tri_test_run(output, year = 2019L),
+    "only one TRI field"
+  )
+  # ----------------------------------------------------------------------------
+  original_values <- tri_test_collect(existing)
+  original <- amadeus::process_tri
+  years_seen <- integer(0)
+  # ----------------------------------------------------------------------------
+  testthat::local_mocked_bindings(
+    process_tri = function(..., year) {
+      years_seen <<- c(years_seen, year)
+      original(..., year = year)
+    },
+    .package = "amadeus"
+  )
+  # ----------------------------------------------------------------------------
+  paths <- tri_test_run(output, year = 2019:2020)
+  actual <- tri_test_collect(paths)
+  # ----------------------------------------------------------------------------
+  testthat::expect_equal(years_seen, 2020L)
+  testthat::expect_equal(sort(unique(actual$year)), 2019:2020)
+  testthat::expect_equal(
+    tri_test_collect(existing)[names(original_values)], original_values
+  )
+  # ----------------------------------------------------------------------------
+  missing_fields <- paste0("STACK_AIR_200_", c("01000", "10000", "50000"))
+  testthat::expect_true(all(actual[actual$year == 2019L, missing_fields] == 0))
+  # ----------------------------------------------------------------------------
+  for (path in paths) {
+    testthat::expect_identical(names(tri_test_collect(path)), names(actual))
+  }
+  # ----------------------------------------------------------------------------
+  checksums <- tools::md5sum(paths)
+  years_seen <- integer(0)
+  tri_test_run(output, year = 2019:2020)
+  # ----------------------------------------------------------------------------
+  testthat::expect_length(years_seen, 0L)
+  testthat::expect_identical(tools::md5sum(paths), checksums)
+})
+
+################################################################################
+testthat::test_that("sedona_tri; skipped schemas and failed writes", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_skipped_schema_")
+  # ----------------------------------------------------------------------------
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  # Separate runs reproduce existing batches with different schemas.
+  first <- tri_test_run(output, year = 2018L)
+  testthat::expect_warning(
+    second <- tri_test_run(output, year = 2019L),
+    "only one TRI field"
+  )
+  paths <- c(first, second)
+  checksums <- tools::md5sum(paths)
+  original_values <- tri_test_collect(second)
+  # ----------------------------------------------------------------------------
+  testthat::local_mocked_bindings(
+    process_tri = function(...) stop("Existing years must not be processed"),
+    .package = "amadeus"
+  )
+  # ----------------------------------------------------------------------------
+  read_batch <- amadeusdb::batch_read
+  paths_read <- character(0)
+  testthat::local_mocked_bindings(
+    batch_read = function(path, view, all) {
+      paths_read <<- c(paths_read, path)
+      read_batch(path, view, all)
+    },
+    .package = "amadeusdb"
+  )
+  # ----------------------------------------------------------------------------
+  local({
+    testthat::local_mocked_bindings(
+      batch_write = function(..., parquet) {
+        writeLines("incomplete output", parquet)
+        stop("simulated schema write failure")
+      },
+      .package = "amadeusdb"
+    )
+    testthat::expect_error(
+      tri_test_run(output, year = 2018:2019),
+      "simulated schema write failure"
+    )
+  })
+  # ----------------------------------------------------------------------------
+  testthat::expect_identical(tools::md5sum(paths), checksums)
+  testthat::expect_length(
+    list.files(output, pattern = "^\\.tri_schema_", all.files = TRUE), 0L
+  )
+  testthat::expect_identical(paths_read, paths)
+  for (view in sprintf("db_tri_batch_%06d", 1:2)) {
+    testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+  }
+  # ----------------------------------------------------------------------------
+  paths_read <- character(0)
+  testthat::expect_identical(tri_test_run(output, year = 2018:2019), paths)
+  testthat::expect_identical(paths_read, paths)
+  actual <- tri_test_collect(paths)
+  # ----------------------------------------------------------------------------
+  testthat::expect_equal(nrow(actual), 6L)
+  testthat::expect_equal(
+    actual$STACK_AIR_200_01000[actual$year == 2019L], rep(0, 3)
+  )
+  testthat::expect_equal(
+    tri_test_collect(second)[names(original_values)], original_values
+  )
+  testthat::expect_identical(tools::md5sum(first), checksums[1])
+  for (view in sprintf("db_tri_batch_%06d", 1:2)) {
+    testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+  }
+})
+
+################################################################################
 testthat::test_that("sedona_tri; no neighbours and repeated/quoted IDs", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_keys_")
@@ -581,12 +888,12 @@ testthat::test_that("sedona_tri; no neighbours and repeated/quoted IDs", {
   # ----------------------------------------------------------------------------
   locs <- locs[c(1, 1), ]
   # ----------------------------------------------------------------------------
-  names(locs)[1] <- 'Site "key"'
+  names(locs)[1] <- 'Site "{key}"'
   # ----------------------------------------------------------------------------
   paths <- tri_test_run(
     file.path(output, "quoted"),
     locs = locs,
-    locs_id = 'Site "key"'
+    locs_id = 'Site "{key}"'
   )
   # ----------------------------------------------------------------------------
   df <- sedonadb::sd_collect(sedonadb::sd_read_parquet(paths))
@@ -702,12 +1009,17 @@ testthat::test_that("sedona_tri; outputs join directly as annual covariates", {
   # ----------------------------------------------------------------------------
   on.exit(unlink(output, recursive = TRUE), add = TRUE)
   # ----------------------------------------------------------------------------
-  paths <- tri_test_run(file.path(output, "tri"), year = c(2018L, 2020L))
+  testthat::expect_warning(
+    paths <- tri_test_run(file.path(output, "tri"), year = c(2018L, 2020L)),
+    "only one TRI field"
+  )
   # ----------------------------------------------------------------------------
   observations <- data.frame(
-    row_id = 1:3,
-    site_id = c("b", "b", "a"),
-    time = as.POSIXct(c("2018-06-01", "2020-06-01", "2019-06-01"), tz = "UTC")
+    row_id = 1:4,
+    site_id = c("b", "b", "a", "a"),
+    time = as.POSIXct(
+      c("2018-06-01", "2020-06-01", "2019-06-01", "2017-06-01"), tz = "UTC"
+    )
   )
   # ----------------------------------------------------------------------------
   input <- file.path(output, "observations.parquet")
@@ -731,6 +1043,10 @@ testthat::test_that("sedona_tri; outputs join directly as annual covariates", {
   actual <- actual[order(actual$row_id), ]
   # ----------------------------------------------------------------------------
   expected <- tri_test_collect(paths)
+  rows <- match(
+    paste(observations$site_id, format(observations$time, "%Y")),
+    paste(expected$site_id, expected$year)
+  )
   # ----------------------------------------------------------------------------
   testthat::expect_equal(actual$row_id, observations$row_id)
   # ----------------------------------------------------------------------------
@@ -738,9 +1054,11 @@ testthat::test_that("sedona_tri; outputs join directly as annual covariates", {
   # ----------------------------------------------------------------------------
   testthat::expect_equal(
     actual$annual_tri_STACK_AIR_100_01000,
-    c(
-      expected$STACK_AIR_100_01000[expected$site_id == "b"],
-      NA_real_
-    )
+    expected$STACK_AIR_100_01000[rows]
+  )
+  # ----------------------------------------------------------------------------
+  testthat::expect_equal(
+    actual$annual_tri_STACK_AIR_200_01000,
+    expected$STACK_AIR_200_01000[rows]
   )
 })

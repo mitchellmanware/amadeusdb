@@ -84,6 +84,10 @@ location/source pair is measured only once per year, in blocks of at most
 field and decay range. When thresholding, pairs beyond the largest cutoff
 are discarded; SQL applies the individual cutoffs and sums contributions.
 No full location-by-source distance matrix is retained.
+Location blocks, SQL templates, and query parameters are prepared once per
+call. Projected location blocks are prepared once per distinct source CRS.
+Source values are extracted once per year, and each source geometry block
+is sliced once before pairing it with the location blocks.
 
 Points, polygons, and multipolygons are supported. Distances are to the
 supplied geometry, not its centroid. Locations without contributing
@@ -92,10 +96,11 @@ a five-digit decay-range suffix. This avoids the ambiguous unsuffixed
 non-air columns currently returned by \code{calculate_tri()} for multiple ranges.
 
 Output files are named \verb{tri_<first_year>_<last_year>.parquet}. Existing
-batches are skipped before source processing. Use a new output directory
-when changing locations or calculation arguments. Within a batch, fields
-absent from a reporting year are filled with zero. Different batches may
-have different chemical/industry columns when source coverage changes.
+batches are skipped before source processing. All returned batches use the
+union of their chemical/industry columns, with fields absent from a reporting
+year filled with zero. Existing batches are rewritten only when their columns
+need alignment; their source values and distances are not recalculated.
+Use a new output directory when changing locations or calculation arguments.
 }
 \note{
 Uses the default SedonaDB context and temporary views prefixed with
