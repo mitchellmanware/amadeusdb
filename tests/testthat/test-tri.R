@@ -76,6 +76,20 @@ tri_test_collect <- function(paths) {
 }
 
 ################################################################################
+tri_test_checksums <- function(paths) {
+  # ----------------------------------------------------------------------------
+  files <- unlist(lapply(paths, function(path) {
+    if (dir.exists(path)) {
+      list.files(path, full.names = TRUE, recursive = TRUE)
+    } else {
+      path
+    }
+  }), use.names = FALSE)
+  # ----------------------------------------------------------------------------
+  tools::md5sum(files)
+}
+
+################################################################################
 # Success cases.
 ################################################################################
 testthat::test_that("sedona_tri; location classes and Parquet schema", {
@@ -110,6 +124,8 @@ testthat::test_that("sedona_tri; location classes and Parquet schema", {
     testthat::expect_false(result$visible)
     # --------------------------------------------------------------------------
     testthat::expect_match(basename(result$value), "^tri_2018_2018.parquet$")
+    # --------------------------------------------------------------------------
+    testthat::expect_true(dir.exists(result$value))
     # --------------------------------------------------------------------------
     db <- sedonadb::sd_read_parquet(result$value)
     # --------------------------------------------------------------------------
@@ -507,11 +523,19 @@ testthat::test_that("sedona_tri; reuse setup across years and blocks", {
   on.exit(unlink(output, recursive = TRUE), add = TRUE)
   # ----------------------------------------------------------------------------
   sources <- lapply(2018:2020, function(year) {
-    amadeus::process_tri(
+    source <- amadeus::process_tri(
       testthat::test_path("..", "testdata", "tri"),
       year = year,
       variables = c("STACK_AIR", "FUGITIVE_AIR")
     )
+    # Equivalent NAD83 definitions may have different WKT across GDAL builds.
+    original_crs <- terra::crs(source)
+    terra::crs(source) <- sub(
+      '"[^"]+"', paste0('"Equivalent CRS ', year, '"'), original_crs
+    )
+    testthat::expect_false(identical(terra::crs(source), original_crs))
+    testthat::expect_true(terra::same.crs(source, original_crs))
+    source
   })
   testthat::local_mocked_bindings(
     process_tri = function(..., year) sources[[year - 2017L]],
@@ -602,8 +626,19 @@ testthat::test_that("sedona_tri; reuse projected locations per source CRS", {
   from <- amadeus::process_tri(
     testthat::test_path("..", "testdata", "tri"), year = 2018L
   )
-  sources <- lapply(2018:2020, function(year) {
-    source <- if (year == 2019L) terra::project(from, "EPSG:32617") else from
+  sources <- lapply(2018:2021, function(year) {
+    source <- if (year %in% 2019:2020) {
+      terra::project(from, "EPSG:32617")
+    } else {
+      from
+    }
+    # Different WKT labels must reuse both the NAD83 and projected CRS entries.
+    original_crs <- terra::crs(source)
+    terra::crs(source) <- sub(
+      '"[^"]+"', paste0('"Equivalent CRS ', year, '"'), original_crs
+    )
+    testthat::expect_false(identical(terra::crs(source), original_crs))
+    testthat::expect_true(terra::same.crs(source, original_crs))
     source$YEAR <- year
     attr(source, "tri_year") <- year
     attr(source, "tri_target_fields") <- attr(from, "tri_target_fields")
@@ -627,7 +662,7 @@ testthat::test_that("sedona_tri; reuse projected locations per source CRS", {
   ranges <- c(1000L, 10000L)
   locs <- sf::st_transform(tri_test_locs(), 4269L)
   actual <- tri_test_collect(tri_test_run(
-    output, year = 2018:2020, locs = locs,
+    output, year = 2018:2021, locs = locs,
     decay_range = ranges, use_threshold = FALSE
   ))
   testthat::expect_identical(projection_calls, 1L)
@@ -930,8 +965,8 @@ testthat::test_that("sedona_tri; batches, changing yearly fields, and resume", {
   # ----------------------------------------------------------------------------
   testthat::expect_equal(df$STACK_AIR_200_01000[df$year == 2019L], rep(0, 3))
   # ----------------------------------------------------------------------------
-  checksum <- tools::md5sum(paths[1])
-  unlink(paths[2])
+  checksum <- tri_test_checksums(paths[1])
+  unlink(paths[2], recursive = TRUE)
   # ----------------------------------------------------------------------------
   original <- amadeus::process_tri
   # ----------------------------------------------------------------------------
@@ -952,7 +987,7 @@ testthat::test_that("sedona_tri; batches, changing yearly fields, and resume", {
   # ----------------------------------------------------------------------------
   testthat::expect_equal(years_seen, 2020L)
   # ----------------------------------------------------------------------------
-  testthat::expect_equal(tools::md5sum(paths[1]), checksum)
+  testthat::expect_equal(tri_test_checksums(paths[1]), checksum)
   # ----------------------------------------------------------------------------
   years_seen <- integer(0)
   # ----------------------------------------------------------------------------
@@ -970,6 +1005,11 @@ testthat::test_that("sedona_tri; resume adds new fields to existing batches", {
   output <- tempfile("tri_resume_schema_")
   # ----------------------------------------------------------------------------
   on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  cache_query <- paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.runtime.list_files_cache_limit'"
+  )
+  cache_before <- sedonadb::sd_collect(sedonadb::sd_sql(cache_query))
   # ----------------------------------------------------------------------------
   testthat::expect_warning(
     existing <- tri_test_run(output, year = 2019L),
@@ -990,6 +1030,9 @@ testthat::test_that("sedona_tri; resume adds new fields to existing batches", {
   # ----------------------------------------------------------------------------
   paths <- tri_test_run(output, year = 2019:2020)
   actual <- tri_test_collect(paths)
+  testthat::expect_identical(
+    sedonadb::sd_collect(sedonadb::sd_sql(cache_query)), cache_before
+  )
   # ----------------------------------------------------------------------------
   testthat::expect_equal(years_seen, 2020L)
   testthat::expect_equal(sort(unique(actual$year)), 2019:2020)
@@ -1004,16 +1047,16 @@ testthat::test_that("sedona_tri; resume adds new fields to existing batches", {
     testthat::expect_identical(names(tri_test_collect(path)), names(actual))
   }
   # ----------------------------------------------------------------------------
-  checksums <- tools::md5sum(paths)
+  checksums <- tri_test_checksums(paths)
   years_seen <- integer(0)
   tri_test_run(output, year = 2019:2020)
   # ----------------------------------------------------------------------------
   testthat::expect_length(years_seen, 0L)
-  testthat::expect_identical(tools::md5sum(paths), checksums)
+  testthat::expect_identical(tri_test_checksums(paths), checksums)
 })
 
 ################################################################################
-testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
+testthat::test_that("sedona_tri; mixed batches and failed replacements", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_skipped_schema_")
   # ----------------------------------------------------------------------------
@@ -1026,7 +1069,32 @@ testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
     "only one TRI field"
   )
   paths <- c(first, second)
-  checksums <- tools::md5sum(paths)
+  # ----------------------------------------------------------------------------
+  # Retain a legacy single-file batch beside a dataset with two part files.
+  for (path in paths) {
+    df <- tri_test_collect(path)
+    unlink(path, recursive = TRUE)
+    if (path == first) {
+      sedonadb::sd_write_parquet(
+        sedonadb::as_sedonadb_dataframe(df), path, single_file_output = TRUE
+      )
+    } else {
+      dir.create(path)
+      for (i in 1:2) {
+        sedonadb::sd_write_parquet(
+          sedonadb::as_sedonadb_dataframe(
+            df[seq_len(nrow(df)) %% 2 == i - 1, ]
+          ),
+          file.path(path, paste0("part", i, ".parquet")),
+          single_file_output = TRUE
+        )
+      }
+    }
+  }
+  testthat::expect_false(dir.exists(first))
+  testthat::expect_length(list.files(second), 2L)
+  checksums <- tri_test_checksums(paths)
+  testthat::expect_false(anyNA(checksums))
   original_values <- tri_test_collect(second)
   # ----------------------------------------------------------------------------
   testthat::local_mocked_bindings(
@@ -1047,7 +1115,8 @@ testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
   local({
     testthat::local_mocked_bindings(
       batch_write = function(..., parquet) {
-        writeLines("incomplete output", parquet)
+        dir.create(parquet)
+        writeLines("incomplete output", file.path(parquet, "part.parquet"))
         stop("simulated schema write failure")
       },
       .package = "amadeusdb"
@@ -1058,7 +1127,7 @@ testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
     )
   })
   # ----------------------------------------------------------------------------
-  testthat::expect_identical(tools::md5sum(paths), checksums)
+  testthat::expect_identical(tri_test_checksums(paths), checksums)
   testthat::expect_length(
     list.files(output, pattern = "^\\.tri_schema_", all.files = TRUE), 0L
   )
@@ -1067,32 +1136,39 @@ testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
     testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
   }
   # ----------------------------------------------------------------------------
-  paths_read <- character(0)
-  local({
-    # Scope the failed rename to this helper without changing base::file.rename.
-    align_batches <- amadeusdb:::tri_align_batches
-    environment(align_batches) <- list2env(
-      list(file.rename = function(from, to) FALSE),
-      parent = environment(align_batches)
+  for (failed_rename in 1:2) {
+    paths_read <- character(0)
+    local({
+      # Fail either the backup or installation; a failed install must roll back.
+      renames <- 0L
+      align_batches <- amadeusdb:::tri_align_batches
+      environment(align_batches) <- list2env(
+        list(file.rename = function(from, to) {
+          renames <<- renames + 1L
+          if (renames == failed_rename) return(FALSE)
+          base::file.rename(from, to)
+        }),
+        parent = environment(align_batches)
+      )
+      testthat::local_mocked_bindings(
+        tri_align_batches = align_batches,
+        .package = "amadeusdb"
+      )
+      testthat::expect_error(
+        tri_test_run(output, year = 2018:2019),
+        paste0("Could not replace TRI batch after schema alignment: ", second),
+        fixed = TRUE
+      )
+    })
+    # --------------------------------------------------------------------------
+    testthat::expect_identical(tri_test_checksums(paths), checksums)
+    testthat::expect_length(
+      list.files(output, pattern = "^\\.tri_schema_", all.files = TRUE), 0L
     )
-    testthat::local_mocked_bindings(
-      tri_align_batches = align_batches,
-      .package = "amadeusdb"
-    )
-    testthat::expect_error(
-      tri_test_run(output, year = 2018:2019),
-      paste0("Could not replace TRI batch after schema alignment: ", second),
-      fixed = TRUE
-    )
-  })
-  # ----------------------------------------------------------------------------
-  testthat::expect_identical(tools::md5sum(paths), checksums)
-  testthat::expect_length(
-    list.files(output, pattern = "^\\.tri_schema_", all.files = TRUE), 0L
-  )
-  testthat::expect_identical(paths_read, paths)
-  for (view in sprintf("db_tri_batch_%06d", 1:2)) {
-    testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+    testthat::expect_identical(paths_read, paths)
+    for (view in sprintf("db_tri_batch_%06d", 1:2)) {
+      testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+    }
   }
   # ----------------------------------------------------------------------------
   paths_read <- character(0)
@@ -1107,10 +1183,61 @@ testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
   testthat::expect_equal(
     tri_test_collect(second)[names(original_values)], original_values
   )
-  testthat::expect_identical(tools::md5sum(first), checksums[1])
+  testthat::expect_identical(tri_test_checksums(first), checksums[1])
+  testthat::expect_true(dir.exists(second))
   for (view in sprintf("db_tri_batch_%06d", 1:2)) {
     testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
   }
+})
+
+################################################################################
+testthat::test_that("tri_align_batches; retain original when rollback fails", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_restore_schema_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  first <- tri_test_run(output, year = 2018L)
+  testthat::expect_warning(
+    second <- tri_test_run(output, year = 2019L), "only one TRI field"
+  )
+  original_values <- tri_test_collect(second)
+  # ----------------------------------------------------------------------------
+  align_batches <- amadeusdb:::tri_align_batches
+  renames <- 0L
+  backup <- NULL
+  environment(align_batches) <- list2env(
+    list(file.rename = function(from, to) {
+      renames <<- renames + 1L
+      if (renames > 1L) return(FALSE)
+      backup <<- to
+      base::file.rename(from, to)
+    }),
+    parent = environment(align_batches)
+  )
+  # ----------------------------------------------------------------------------
+  testthat::expect_error(
+    align_batches(c(first, second), "site_id"),
+    "Could not restore TRI batch; original retained at:"
+  )
+  testthat::expect_true(dir.exists(backup))
+  testthat::expect_equal(tri_test_collect(backup), original_values)
+  testthat::expect_identical(
+    list.files(
+      output, pattern = "^\\.tri_schema_", all.files = TRUE, full.names = TRUE
+    ),
+    backup
+  )
+  # ----------------------------------------------------------------------------
+  # Recreate an older single-file batch and verify successful migration.
+  sedonadb::sd_write_parquet(
+    sedonadb::as_sedonadb_dataframe(original_values), second,
+    single_file_output = TRUE
+  )
+  testthat::expect_false(dir.exists(second))
+  amadeusdb:::tri_align_batches(c(first, second), "site_id")
+  testthat::expect_true(dir.exists(second))
+  testthat::expect_equal(
+    tri_test_collect(second)[names(original_values)], original_values
+  )
 })
 
 ################################################################################

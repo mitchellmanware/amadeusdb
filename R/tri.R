@@ -32,7 +32,7 @@
 #'   passed to [amadeus::process_tri()].
 #' @param radius numeric(1). Optional location buffer passed to
 #'   [prepare_locs()]. Default `0` leaves the supplied geometries unchanged.
-#' @param batch integer(1). Reporting years per output file, default `1L`.
+#' @param batch integer(1). Reporting years per output dataset, default `1L`.
 #'
 #' @details
 #' Requested years are expanded to an ascending inclusive sequence before
@@ -54,8 +54,10 @@
 #' No full location-by-source distance matrix is retained.
 #' Location blocks, SQL templates, and query parameters are prepared once per
 #' call. Projected location blocks, polygon centroids, and source-selection
-#' buffers are prepared once per distinct source CRS. Each range's buffers use
-#' all extraction locations; source eligibility is checked once per year/range.
+#' buffers are prepared once per distinct source CRS. Equivalent definitions
+#' share cached geometry even when their WKT text differs. Each range's buffers
+#' use all extraction locations. Source eligibility is checked once per year
+#' and range.
 #' Source values are extracted once per year, and each source geometry block
 #' is sliced once before pairing it with the location blocks.
 #'
@@ -66,15 +68,17 @@
 #' a five-digit decay-range suffix. This avoids the ambiguous unsuffixed
 #' non-air columns currently returned by `calculate_tri()` for multiple ranges.
 #'
-#' Output files are named `tri_<first_year>_<last_year>.parquet`. Existing
-#' batches are skipped before source processing. All returned batches use the
+#' Output datasets are directories named `tri_<first_year>_<last_year>.parquet`
+#' containing one or more Parquet files. Existing batches, including single-file
+#' outputs from earlier versions, are skipped before source processing.
+#' All returned batches use the
 #' union of their chemical/industry columns, with fields absent from a reporting
 #' year filled with zero. Existing batches are rewritten only when their columns
 #' need alignment; their source values and distances are not recalculated.
 #' Use a new output directory when changing locations or calculation arguments.
 #'
 #' @return Invisibly, absolute Parquet paths, including skipped batches.
-#'   Each file contains `locs_id`, integer reporting `year`, and numeric
+#'   Each batch contains `locs_id`, integer reporting `year`, and numeric
 #'   columns named `sprintf("%s_%05d", target_field, decay_range)`. The `year`
 #'   key can be used directly with `join_covariates(annual = ...)`; it
 #'   corresponds to `time` in [amadeus::calculate_tri()] results.
@@ -265,7 +269,9 @@ sedona_tri <- function(
       # ------------------------------------------------------------------------
       # Reuse prepared blocks; project only if a different source CRS is found.
       chr_source_crs <- terra::crs(from)
-      int_crs <- match(chr_source_crs, chr_locs_crs)
+      int_crs <- match(TRUE, vapply(
+        chr_locs_crs, terra::same.crs, logical(1), y = chr_source_crs
+      ))
       if (is.na(int_crs)) {
         vect_locs <- terra::project(vect_locations, chr_source_crs)
         chr_locs_crs <- c(chr_locs_crs, chr_source_crs)
@@ -377,14 +383,14 @@ sedona_tri <- function(
       }
     }
     # --------------------------------------------------------------------------
-    # Write batch .parquet.
+    # A trailing slash makes SedonaDB treat the .parquet path as a directory.
     amadeusdb::batch_write(
       locs_id = locs_id_sql,
       time_id = "year",
       columns = paste(sql_columns, collapse = ", "),
       views = chr_annual,
-      parquet = chr_parquet[b],
-      single = TRUE
+      parquet = paste0(chr_parquet[b], "/"),
+      single = FALSE
     )
     # --------------------------------------------------------------------------
     # Remove yearly views now represented by the written batch.
@@ -406,7 +412,7 @@ sedona_tri <- function(
 #' with zero and arranging columns consistently. Reuse existing covariate values
 #' without processing source files or recalculating distances.
 #'
-#' @param paths character. Paths to existing single-file Parquet batches from
+#' @param paths character. Parquet file or dataset directory paths from
 #'   [sedona_tri()], including batches skipped during a resumed run.
 #' @param locs_id character(1). Unquoted location identifier column name.
 #'
@@ -419,19 +425,24 @@ sedona_tri <- function(
 #' names and order, not conflicting types or calculation arguments.
 #'
 #' Batches already matching the common schema are left unchanged. Each changed
-#' batch is written to a temporary file in the same directory and replaces its
-#' original only after writing succeeds. Replacements occur one file at a time;
-#' a later failure does not roll back earlier successful replacements. Temporary
-#' files and registered views are cleaned on exit.
+#' batch is written to a temporary dataset beside the original. After writing
+#' succeeds, the original is moved aside before installing the replacement.
+#' If installation fails, the original is restored; if restoration also fails,
+#' the original is retained at the backup path reported in the error.
+#' Replacements occur one batch at a time; a later failure does not roll back
+#' earlier successful replacements. Temporary datasets and registered views are
+#' cleaned on exit. Rewritten single-file batches become dataset directories.
+#' After rewriting, SedonaDB's file-list cache is cleared so subsequent reads
+#' see the replacement part files. Its configured size is restored immediately.
 #'
-#' Each file is registered once, and that view serves both schema inspection
+#' Each batch is registered once, and that view serves both schema inspection
 #' and any rewrite. Only column names are collected into R; covariate rows
 #' remain in SedonaDB. Uses the default context and reserves view names
 #' prefixed with `db_tri_batch_`.
-#' Fewer than two paths are returned immediately without reading any files.
+#' Fewer than two paths are returned immediately without reading any batches.
 #'
-#' @return Invisibly, the supplied character vector of Parquet paths. Files may
-#'   have been replaced to align their schemas.
+#' @return Invisibly, the supplied character vector of Parquet paths. Batches
+#'   may have been replaced to align their schemas.
 #' @seealso [sedona_tri()], [batch_read()], [view_schema()], [batch_write()]
 #' @keywords internal
 tri_align_batches <- function(
@@ -442,11 +453,11 @@ tri_align_batches <- function(
     return(invisible(paths))
   }
   # ----------------------------------------------------------------------------
-  # Inspect files separately because their schemas may not yet be compatible.
+  # Inspect batches separately because their schemas may not yet be compatible.
   chr_views <- character(0)
   chr_temporary <- character(0)
   on.exit(amadeusdb::cleanup_views(chr_views), add = TRUE)
-  on.exit(unlink(chr_temporary), add = TRUE)
+  on.exit(unlink(chr_temporary, recursive = TRUE), add = TRUE)
   int_paths <- seq_along(paths)
   chr_batches <- sprintf("db_tri_batch_%06d", int_paths)
   list_columns <- vector("list", length(paths))
@@ -461,6 +472,20 @@ tri_align_batches <- function(
   chr_schema <- c(locs_id, "year", chr_columns)
   locs_id_sql <- amadeusdb::quote_sql(locs_id)
   sql_columns <- amadeusdb::quote_sql(chr_columns)
+  # ----------------------------------------------------------------------------
+  # Replaced datasets must not retain cached listings of their old part files.
+  if (any(!vapply(list_columns, identical, logical(1), chr_schema))) {
+    on.exit({
+      chr_cache <- sedonadb::sd_collect(sedonadb::sd_sql(paste0(
+        "SELECT value FROM information_schema.df_settings WHERE name = ",
+        "'datafusion.runtime.list_files_cache_limit'"
+      )))$value
+      sedonadb::sd_sql("SET datafusion.runtime.list_files_cache_limit = '0'")
+      sedonadb::sd_sql(paste0(
+        "SET datafusion.runtime.list_files_cache_limit = '", chr_cache, "'"
+      ))
+    }, add = TRUE)
+  }
   # ----------------------------------------------------------------------------
   # Write replacements beside their originals and replace only after success.
   for (i in int_paths) {
@@ -483,13 +508,25 @@ tri_align_batches <- function(
       time_id = "year",
       columns = sql_select,
       views = chr_batches[i],
-      parquet = chr_path,
-      single = TRUE
+      parquet = paste0(chr_path, "/"),
+      single = FALSE
     )
     chr_views <- amadeusdb::batch_drop(chr_views, chr_batches[i])
-    if (!file.rename(chr_path, paths[i])) {
+    chr_backup <- tempfile(
+      pattern = ".tri_schema_backup_",
+      tmpdir = dirname(paths[i]),
+      fileext = ".parquet"
+    )
+    if (!file.rename(paths[i], chr_backup)) {
       stop("Could not replace TRI batch after schema alignment: ", paths[i])
     }
+    if (!file.rename(chr_path, paths[i])) {
+      if (!file.rename(chr_backup, paths[i])) {
+        stop("Could not restore TRI batch; original retained at: ", chr_backup)
+      }
+      stop("Could not replace TRI batch after schema alignment: ", paths[i])
+    }
+    unlink(chr_backup, recursive = TRUE)
   }
   invisible(paths)
 }

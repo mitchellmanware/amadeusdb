@@ -58,11 +58,11 @@ passed to \code{\link[amadeus:process_tri]{amadeus::process_tri()}}.}
 \item{radius}{numeric(1). Optional location buffer passed to
 \code{\link[=prepare_locs]{prepare_locs()}}. Default \code{0} leaves the supplied geometries unchanged.}
 
-\item{batch}{integer(1). Reporting years per output file, default \code{1L}.}
+\item{batch}{integer(1). Reporting years per output dataset, default \code{1L}.}
 }
 \value{
 Invisibly, absolute Parquet paths, including skipped batches.
-Each file contains \code{locs_id}, integer reporting \code{year}, and numeric
+Each batch contains \code{locs_id}, integer reporting \code{year}, and numeric
 columns named \code{sprintf("\%s_\%05d", target_field, decay_range)}. The \code{year}
 key can be used directly with \code{join_covariates(annual = ...)}; it
 corresponds to \code{time} in \code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}} results.
@@ -92,8 +92,10 @@ cutoff and source eligibility before summing contributions.
 No full location-by-source distance matrix is retained.
 Location blocks, SQL templates, and query parameters are prepared once per
 call. Projected location blocks, polygon centroids, and source-selection
-buffers are prepared once per distinct source CRS. Each range's buffers use
-all extraction locations; source eligibility is checked once per year/range.
+buffers are prepared once per distinct source CRS. Equivalent definitions
+share cached geometry even when their WKT text differs. Each range's buffers
+use all extraction locations. Source eligibility is checked once per year
+and range.
 Source values are extracted once per year, and each source geometry block
 is sliced once before pairing it with the location blocks.
 
@@ -104,8 +106,10 @@ sources receive zero. Every covariate, including non-air releases, receives
 a five-digit decay-range suffix. This avoids the ambiguous unsuffixed
 non-air columns currently returned by \code{calculate_tri()} for multiple ranges.
 
-Output files are named \verb{tri_<first_year>_<last_year>.parquet}. Existing
-batches are skipped before source processing. All returned batches use the
+Output datasets are directories named \verb{tri_<first_year>_<last_year>.parquet}
+containing one or more Parquet files. Existing batches, including single-file
+outputs from earlier versions, are skipped before source processing.
+All returned batches use the
 union of their chemical/industry columns, with fields absent from a reporting
 year filled with zero. Existing batches are rewritten only when their columns
 need alignment; their source values and distances are not recalculated.

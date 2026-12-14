@@ -7,14 +7,14 @@
 tri_align_batches(paths, locs_id)
 }
 \arguments{
-\item{paths}{character. Paths to existing single-file Parquet batches from
+\item{paths}{character. Parquet file or dataset directory paths from
 \code{\link[=sedona_tri]{sedona_tri()}}, including batches skipped during a resumed run.}
 
 \item{locs_id}{character(1). Unquoted location identifier column name.}
 }
 \value{
-Invisibly, the supplied character vector of Parquet paths. Files may
-have been replaced to align their schemas.
+Invisibly, the supplied character vector of Parquet paths. Batches
+may have been replaced to align their schemas.
 }
 \description{
 Give all supplied TRI batches the same columns by filling absent covariates
@@ -30,16 +30,21 @@ must supply compatible key and covariate types; this helper aligns column
 names and order, not conflicting types or calculation arguments.
 
 Batches already matching the common schema are left unchanged. Each changed
-batch is written to a temporary file in the same directory and replaces its
-original only after writing succeeds. Replacements occur one file at a time;
-a later failure does not roll back earlier successful replacements. Temporary
-files and registered views are cleaned on exit.
+batch is written to a temporary dataset beside the original. After writing
+succeeds, the original is moved aside before installing the replacement.
+If installation fails, the original is restored; if restoration also fails,
+the original is retained at the backup path reported in the error.
+Replacements occur one batch at a time; a later failure does not roll back
+earlier successful replacements. Temporary datasets and registered views are
+cleaned on exit. Rewritten single-file batches become dataset directories.
+After rewriting, SedonaDB's file-list cache is cleared so subsequent reads
+see the replacement part files. Its configured size is restored immediately.
 
-Each file is registered once, and that view serves both schema inspection
+Each batch is registered once, and that view serves both schema inspection
 and any rewrite. Only column names are collected into R; covariate rows
 remain in SedonaDB. Uses the default context and reserves view names
 prefixed with \code{db_tri_batch_}.
-Fewer than two paths are returned immediately without reading any files.
+Fewer than two paths are returned immediately without reading any batches.
 }
 \seealso{
 \code{\link[=sedona_tri]{sedona_tri()}}, \code{\link[=batch_read]{batch_read()}}, \code{\link[=view_schema]{view_schema()}}, \code{\link[=batch_write]{batch_write()}}
