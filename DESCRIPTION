@@ -1,6 +1,6 @@
 Package: amadeusdb
 Title: Database Supported Functions for amadeus Environmental Data
-Version: 0.0.12
+Version: 0.0.13
 Authors@R: c(
     person(given = "Mitchell", family = "Manware", role = c("aut", "ctb"), comment = c(ORCID = "0009-0003-6440-6106")),
     person(given = "Getachew", family = "Tedla", role = c("aut", "ctb"), comment = c(ORCID = "0000-0001-9205-7925")),
@@ -20,10 +20,10 @@ Imports:
     sedonadb,
     sf,
     stats,
+    terra,
     tidyselect
 Suggests:
     dplyr,
-    terra,
     testthat (>= 3.0.0)
 Remotes:
     NIEHS/amadeus

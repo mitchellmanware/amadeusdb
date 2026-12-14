@@ -2,16 +2,20 @@
 #' Validate shared SedonaDB extraction arguments
 #'
 #' @description
-#' Check prepared locations, dates, input and output paths, and batch sizes
-#' supplied by `sedona_*()` functions. Check raster-specific arguments only
-#' when `raster = TRUE`.
+#' Check prepared locations, dates or reporting years, input and output paths,
+#' and batch sizes supplied by `sedona_*()` functions. Check raster-specific
+#' arguments only when `raster = TRUE`.
 #'
 #' @param locs sf object. Locations returned by [prepare_locs()], with a column
 #'   named `geometry` and exactly one geometry type: `POINT`, `POLYGON`, or
 #'   `MULTIPOLYGON`.
-#' @param date character(2). Start and end dates after the caller has repeated a
-#'   single date. Only storage type and length are checked; date values,
-#'   missingness, and chronological order are not checked.
+#' @param date NULL or character(2). Start and end dates after the caller has
+#'   repeated a single date. Only storage type and length are checked; date
+#'   values, missingness, and chronological order are not checked. Supply
+#'   either `date` or `year`, leaving the other NULL.
+#' @param year NULL or numeric. Non-empty vector of finite, non-missing whole
+#'   reporting years between 1 and 9999, inclusive. Integer and double vectors
+#'   are accepted. Years are not sorted or deduplicated by this helper.
 #' @param input character(1). Non-empty path to an existing input directory.
 #'   The immediate entries listed by [list.files()] must contain at least one
 #'   file and no directories. This check does not search subdirectories or
@@ -47,16 +51,18 @@
 #' `raster = TRUE`, or `NULL` otherwise.
 #'
 #' @importFrom checkmate assert_choice assert_class assert_directory_exists
-#'   assert_file assert_flag assert_integer assert_string assert_subset
+#'   assert_file assert_flag assert_integer assert_numeric assert_string
+#'   assert_subset
 #' @importFrom sf st_geometry_type
 #'
 #' @seealso \code{\link{check_views}()}, [prepare_locs()], [sedona_geos()],
-#'   [sedona_hms()]
+#'   [sedona_hms()], [sedona_tri()]
 #' @keywords internal
 #' @export
 check_arguments <- function(
   locs,
-  date,
+  date = NULL,
+  year = NULL,
   input,
   output,
   batch,
@@ -80,8 +86,26 @@ check_arguments <- function(
   chr_locsgeom <- as.character(unique(sf::st_geometry_type(locs)))
   checkmate::assert_choice(chr_locsgeom, c("POINT", "POLYGON", "MULTIPOLYGON"))
   # ----------------------------------------------------------------------------
-  # Ensure the `date` vector contains two dates after coersion (rep(...)).
-  checkmate::assert_character(date, len = 2)
+  # Validate the temporal argument supplied by the calling function.
+  if (is.null(date) == is.null(year)) {
+    stop("Supply exactly one of `date` or `year`.")
+  }
+  if (!is.null(date)) {
+    # Ensure `date` contains two endpoints after caller-side normalization.
+    checkmate::assert_character(date, len = 2)
+  } else {
+    checkmate::assert_numeric(
+      year,
+      lower = 1,
+      upper = 9999,
+      min.len = 1L,
+      any.missing = FALSE,
+      finite = TRUE
+    )
+    if (any(year != trunc(year))) {
+      stop("`year` must contain whole years.")
+    }
+  }
   # ----------------------------------------------------------------------------
   # `input`
   # ----------------------------------------------------------------------------
@@ -99,7 +123,7 @@ check_arguments <- function(
   amadeusdb::check_output(output)
   # ----------------------------------------------------------------------------
   # Ensure `batch` is an integer value.
-  checkmate::assert_integer(batch, lower = 1)
+  checkmate::assert_integer(batch, lower = 1, len = 1L, any.missing = FALSE)
   # ----------------------------------------------------------------------------
   # Arguments `fun`, `variable`, `band`, `touches`, and `exclude_nodata` are
   # used in raster extraction data only.

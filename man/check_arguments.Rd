@@ -6,7 +6,8 @@
 \usage{
 check_arguments(
   locs,
-  date,
+  date = NULL,
+  year = NULL,
   input,
   output,
   batch,
@@ -23,9 +24,14 @@ check_arguments(
 named \code{geometry} and exactly one geometry type: \code{POINT}, \code{POLYGON}, or
 \code{MULTIPOLYGON}.}
 
-\item{date}{character(2). Start and end dates after the caller has repeated a
-single date. Only storage type and length are checked; date values,
-missingness, and chronological order are not checked.}
+\item{date}{NULL or character(2). Start and end dates after the caller has
+repeated a single date. Only storage type and length are checked; date
+values, missingness, and chronological order are not checked. Supply
+either \code{date} or \code{year}, leaving the other NULL.}
+
+\item{year}{NULL or numeric. Non-empty vector of finite, non-missing whole
+reporting years between 1 and 9999, inclusive. Integer and double vectors
+are accepted. Years are not sorted or deduplicated by this helper.}
 
 \item{input}{character(1). Non-empty path to an existing input directory.
 The immediate entries listed by \code{\link[=list.files]{list.files()}} must contain at least one
@@ -62,9 +68,9 @@ On successful completion, invisibly returns \code{exclude_nodata} when
 \code{raster = TRUE}, or \code{NULL} otherwise.
 }
 \description{
-Check prepared locations, dates, input and output paths, and batch sizes
-supplied by \verb{sedona_*()} functions. Check raster-specific arguments only
-when \code{raster = TRUE}.
+Check prepared locations, dates or reporting years, input and output paths,
+and batch sizes supplied by \verb{sedona_*()} functions. Check raster-specific
+arguments only when \code{raster = TRUE}.
 }
 \details{
 This helper does not coerce inputs. The \code{batch} check does not enforce a
@@ -76,6 +82,6 @@ Creating \code{output} is a side effect and can occur before a later check fails
 }
 \seealso{
 \code{\link{check_views}()}, \code{\link[=prepare_locs]{prepare_locs()}}, \code{\link[=sedona_geos]{sedona_geos()}},
-\code{\link[=sedona_hms]{sedona_hms()}}
+\code{\link[=sedona_hms]{sedona_hms()}}, \code{\link[=sedona_tri]{sedona_tri()}}
 }
 \keyword{internal}

@@ -118,7 +118,7 @@ sedona_hms <- function(
   # Coerce `date` to vector of 2 if not already.
   date <- amadeusdb::fl_dates(amadeus::sequence_dates(date, hyphen = TRUE))
   # ----------------------------------------------------------------------------
-  # Check arguments.
+  # Check common arguments.
   amadeusdb::check_arguments(
     locs = sf_locs,
     date = date,

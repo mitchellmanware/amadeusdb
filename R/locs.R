@@ -134,7 +134,7 @@ prepare_sf <- function(
     # --------------------------------------------------------------------------
     # If `data.frame` object, create an `sf` from lat and lon coordinates.
     sf_locs <- sf::st_as_sf(
-      data.frame(locs),
+      data.frame(locs, check.names = FALSE),
       coords = c("lon", "lat"),
       crs = sf::st_crs("EPSG:4326"),
       remove = FALSE
