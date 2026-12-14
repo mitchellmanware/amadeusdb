@@ -158,7 +158,7 @@ sedona_geos <- function(
     )
   )
   # ----------------------------------------------------------------------------
-  # Check arguments.
+  # Check common arguments.
   amadeusdb::check_arguments(
     locs = sf_locs,
     date = date,
@@ -314,7 +314,7 @@ sedona_geos <- function(
           list_params,
           list(
             # $5: summary statistic
-            fun, # $5: statistic
+            fun,
             # $6: summarize based on all touched cells (TRUE/FALSE)
             as.integer(touches),
             # $7: exclude no data (TRUE/FALSE)

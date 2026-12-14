@@ -24,6 +24,10 @@ chr_hms <- "crs/hms/hms_smoke20190101.shp"
 sf_hms <- sf::st_read(chr_hms)
 crs_hms <- sf::st_crs(sf_hms)
 
+# ------------------                  TRI                   --------------------
+# amadeus::process_tri() assigns NAD83 to TRI source coordinates.
+crs_tri <- sf::st_crs("EPSG:4269")
+
 # ------------------------------------------------------------------------------
 # Merge CRS data into list.
 list_crs <- list(
@@ -47,6 +51,13 @@ list_crs <- list(
     crs = crs_hms,
     reference = "",
     notes = "Set based on manual inspection of raw .shp file."
+  ),
+  tri = list(
+    source = "tri",
+    collection = "",
+    crs = crs_tri,
+    reference = "amadeus::process_tri()",
+    notes = "NAD83 (EPSG:4269), as assigned by amadeus::process_tri()."
   )
 )
 

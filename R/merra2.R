@@ -131,7 +131,7 @@ sedona_merra2 <- function(
     )
   )
   # ----------------------------------------------------------------------------
-  # Check arguments.
+  # Check common arguments.
   amadeusdb::check_arguments(
     locs = sf_locs,
     date = date,
