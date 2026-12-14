@@ -197,7 +197,7 @@ testthat::test_that("sedona_tri == calculate_tri; geometry and decay options", {
     prepared <- amadeusdb::prepare_locs(
       locs,
       "site_id",
-      crs = amadeusdb:::.amadeusdb$list_crs$geos$crs,
+      crs = amadeusdb:::.amadeusdb$list_crs$tri$crs,
       radius = radius
     )
     # --------------------------------------------------------------------------
@@ -247,6 +247,39 @@ testthat::test_that("sedona_tri == calculate_tri; geometry and decay options", {
 })
 
 ################################################################################
+testthat::test_that("sedona_tri == calculate_tri; input CRSs", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_input_crs_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  # ----------------------------------------------------------------------------
+  from <- amadeus::process_tri(
+    testthat::test_path("..", "testdata", "tri"), year = 2018L
+  )
+  crs_tri <- amadeusdb:::.amadeusdb$list_crs$tri$crs
+  testthat::expect_equal(crs_tri$epsg, 4269L)
+  testthat::expect_true(crs_tri == sf::st_crs(terra::crs(from)))
+  # ----------------------------------------------------------------------------
+  for (crs in c(4269L, 4326L, 32617L)) {
+    locs <- sf::st_transform(tri_test_locs(), crs)
+    expected <- suppressMessages(amadeus::calculate_tri(
+      from = from, locs = locs, decay_range = c(1000L, 10000L)
+    ))
+    expected <- as.data.frame(expected[order(expected$site_id), ])
+    names(expected)[names(expected) == "time"] <- "year"
+    rownames(expected) <- NULL
+    # --------------------------------------------------------------------------
+    actual <- tri_test_collect(tri_test_run(
+      file.path(output, as.character(crs)),
+      locs = locs, decay_range = c(1000L, 10000L)
+    ))
+    testthat::expect_equal(
+      actual, expected[names(actual)], tolerance = 1e-10,
+      info = paste("Input EPSG:", crs)
+    )
+  }
+})
+
+################################################################################
 testthat::test_that("sedona_tri; non-air fields have range suffixes", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_water_")
@@ -283,6 +316,32 @@ testthat::test_that("sedona_tri; non-air fields have range suffixes", {
         tolerance = 1e-10
       )
     }
+  }
+})
+
+################################################################################
+# Field mapping.
+################################################################################
+testthat::test_that("tri_fields; infer targets without metadata", {
+  # ----------------------------------------------------------------------------
+  from <- amadeus::process_tri(
+    testthat::test_path("..", "testdata", "tri"), year = 2018L
+  )
+  ranges <- c(1000L, 10000L)
+  expected <- amadeusdb:::tri_fields(from, C0 = NULL, decay_range = ranges)
+  # ----------------------------------------------------------------------------
+  # Missing and empty metadata both infer release fields, excluding coordinates.
+  for (metadata in list(NULL, character(0))) {
+    attr(from, "tri_target_fields") <- metadata
+    actual <- amadeusdb:::tri_fields(from, C0 = NULL, decay_range = ranges)
+    testthat::expect_identical(actual, expected)
+    testthat::expect_identical(
+      actual$columns,
+      c(
+        "STACK_AIR_100_01000", "STACK_AIR_200_01000",
+        "STACK_AIR_100_10000", "STACK_AIR_200_10000"
+      )
+    )
   }
 })
 
@@ -380,7 +439,7 @@ testthat::test_that("sedona_tri; reuse setup across years and blocks", {
   )
   # ----------------------------------------------------------------------------
   testthat::expect_identical(location_splits, 1L)
-  testthat::expect_identical(projection_calls, 1L)
+  testthat::expect_identical(projection_calls, 0L)
   testthat::expect_identical(distance_calls, 6L)
   testthat::expect_identical(
     sort(templates),
@@ -428,14 +487,16 @@ testthat::test_that("sedona_tri; reuse projected locations per source CRS", {
   )
   # ----------------------------------------------------------------------------
   ranges <- c(1000L, 10000L)
+  locs <- sf::st_transform(tri_test_locs(), 4269L)
   actual <- tri_test_collect(tri_test_run(
-    output, year = 2018:2020, decay_range = ranges, use_threshold = FALSE
+    output, year = 2018:2020, locs = locs,
+    decay_range = ranges, use_threshold = FALSE
   ))
-  testthat::expect_identical(projection_calls, 2L)
+  testthat::expect_identical(projection_calls, 1L)
   # ----------------------------------------------------------------------------
   for (i in seq_along(sources)) {
     expected <- suppressMessages(amadeus::calculate_tri(
-      from = sources[[i]], locs = tri_test_locs(),
+      from = sources[[i]], locs = locs,
       decay_range = ranges, use_threshold = FALSE
     ))
     expected <- as.data.frame(expected[order(expected$site_id), ])
@@ -583,11 +644,15 @@ testthat::test_that("sedona_tri; block indices and totals", {
   # ----------------------------------------------------------------------------
   dimensions <- list()
   # ----------------------------------------------------------------------------
-  from <- amadeus::process_tri(
-    # --------------------------------------------------------------------------
-    testthat::test_path("..", "testdata", "tri"),
-    year = 2018L
+  # Use the same geometry and CRS for the location and repeated sources.
+  # NAD83/WGS84 datum shifts must not affect this block-aggregation check.
+  source_locs <- sf::st_as_sf(
+    tri_test_locs("data.frame")[2, ],
+    coords = c("lon", "lat"), crs = 4269L
   )
+  from <- terra::vect(source_locs)
+  from$STACK_AIR_100 <- 2
+  from$STACK_AIR_200 <- 3
   # ----------------------------------------------------------------------------
   # Repeating a source makes the expected total exactly proportional to count.
   from <- from[rep(1L, 1001L), ]
@@ -603,7 +668,7 @@ testthat::test_that("sedona_tri; block indices and totals", {
   # ----------------------------------------------------------------------------
   df <- tri_test_collect(tri_test_run(
     file.path(output, "sources"),
-    locs = tri_test_locs()[2, ],
+    locs = source_locs,
     decay_range = 1000L
   ))
   # ----------------------------------------------------------------------------
@@ -785,7 +850,7 @@ testthat::test_that("sedona_tri; resume adds new fields to existing batches", {
 })
 
 ################################################################################
-testthat::test_that("sedona_tri; skipped schemas and failed writes", {
+testthat::test_that("sedona_tri; skipped schemas and failed replacements", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_skipped_schema_")
   # ----------------------------------------------------------------------------
@@ -827,6 +892,34 @@ testthat::test_that("sedona_tri; skipped schemas and failed writes", {
     testthat::expect_error(
       tri_test_run(output, year = 2018:2019),
       "simulated schema write failure"
+    )
+  })
+  # ----------------------------------------------------------------------------
+  testthat::expect_identical(tools::md5sum(paths), checksums)
+  testthat::expect_length(
+    list.files(output, pattern = "^\\.tri_schema_", all.files = TRUE), 0L
+  )
+  testthat::expect_identical(paths_read, paths)
+  for (view in sprintf("db_tri_batch_%06d", 1:2)) {
+    testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+  }
+  # ----------------------------------------------------------------------------
+  paths_read <- character(0)
+  local({
+    # Scope the failed rename to this helper without changing base::file.rename.
+    align_batches <- amadeusdb:::tri_align_batches
+    environment(align_batches) <- list2env(
+      list(file.rename = function(from, to) FALSE),
+      parent = environment(align_batches)
+    )
+    testthat::local_mocked_bindings(
+      tri_align_batches = align_batches,
+      .package = "amadeusdb"
+    )
+    testthat::expect_error(
+      tri_test_run(output, year = 2018:2019),
+      paste0("Could not replace TRI batch after schema alignment: ", second),
+      fixed = TRUE
     )
   })
   # ----------------------------------------------------------------------------
@@ -911,6 +1004,29 @@ testthat::test_that("sedona_tri; no neighbours and repeated/quoted IDs", {
 ################################################################################
 # Failure cases.
 ################################################################################
+testthat::test_that("tri_fields; reject missing targets and nonnumeric C0", {
+  # ----------------------------------------------------------------------------
+  from <- amadeus::process_tri(
+    testthat::test_path("..", "testdata", "tri"), year = 2018L
+  )
+  # ----------------------------------------------------------------------------
+  # A source with only reporting metadata has no covariates to aggregate.
+  metadata_only <- from[, c("YEAR", "LONGITUDE", "LATITUDE")]
+  attr(metadata_only, "tri_target_fields") <- NULL
+  testthat::expect_error(
+    amadeusdb:::tri_fields(metadata_only, C0 = NULL, decay_range = 1000L),
+    "No TRI target fields found in `from`.", fixed = TRUE
+  )
+  # ----------------------------------------------------------------------------
+  # A valid C0 column name does not guarantee numeric source values.
+  from$chemical_name <- "benzene"
+  testthat::expect_error(
+    amadeusdb:::tri_fields(from, C0 = "chemical_name", decay_range = 1000L),
+    "TRI source-value columns selected by `C0` must be numeric.", fixed = TRUE
+  )
+})
+
+################################################################################
 testthat::test_that("sedona_tri; C0 inference and validation failures", {
   # ----------------------------------------------------------------------------
   output <- tempfile("tri_errors_")
@@ -944,7 +1060,6 @@ testthat::test_that("sedona_tri; C0 inference and validation failures", {
     list(chemical = "missing"),
     list(ignore_case = NA),
     list(locs_id = "missing"),
-    list(locs_id = "year"),
     list(radius = -1),
     list(industry_group = "missing")
   )) {
@@ -954,6 +1069,35 @@ testthat::test_that("sedona_tri; C0 inference and validation failures", {
       c(list(output = file.path(output, "invalid")), args)
     ))
   }
+  # ----------------------------------------------------------------------------
+  # Character-vector assertions accept blank strings, including mixed selectors.
+  for (chemical in list("", " \t\n", c("benzene", " "))) {
+    testthat::expect_error(
+      tri_test_run(file.path(output, "blank_chemical"), chemical = chemical),
+      "`chemical` cannot be empty.", fixed = TRUE
+    )
+  }
+  # ----------------------------------------------------------------------------
+  # Supply an existing column so validation reaches the reserved-name check.
+  locs <- tri_test_locs()
+  names(locs)[names(locs) == "site_id"] <- "year"
+  testthat::expect_error(
+    tri_test_run(
+      file.path(output, "reserved_id"), locs = locs, locs_id = "year"
+    ),
+    "`locs_id` must differ from `year`.", fixed = TRUE
+  )
+  # ----------------------------------------------------------------------------
+  # Location identifiers must also differ from generated covariate names.
+  locs <- tri_test_locs()
+  names(locs)[names(locs) == "site_id"] <- "STACK_AIR_100_01000"
+  testthat::expect_error(
+    tri_test_run(
+      file.path(output, "covariate_id"),
+      locs = locs, locs_id = "STACK_AIR_100_01000", decay_range = 1000L
+    ),
+    "`locs_id` must differ from TRI output columns.", fixed = TRUE
+  )
   # ----------------------------------------------------------------------------
   testthat::expect_error(
     tri_test_run(file.path(output, "no_year"), year = 2017),

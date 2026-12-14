@@ -39,8 +39,10 @@
 #' that sequence; a missing year raises an error from [amadeus::process_tri()].
 #'
 #' Each covariate is `sum(C0 * exp(-3 * distance / decay_range))`, ignoring
-#' missing source values. Distances use [terra::distance()] with locations
-#' transformed to the source CRS, matching [amadeus::calculate_tri()]. Each
+#' missing source values. Locations are transformed directly to NAD83
+#' (`EPSG:4269`) by [prepare_locs()], matching the CRS assigned by
+#' [amadeus::process_tri()], before any optional buffering. Distances use
+#' [terra::distance()], matching [amadeus::calculate_tri()]. Each
 #' location/source pair is measured only once per year, in blocks of at most
 #' 1,000 locations and 1,000 sources. The same distances serve every target
 #' field and decay range. When thresholding, pairs beyond the largest cutoff
@@ -109,7 +111,7 @@ sedona_tri <- function(
   sf_locs <- amadeusdb::prepare_locs(
     locs = locs,
     locs_id = locs_id,
-    crs = .amadeusdb$list_crs$geos$crs,
+    crs = .amadeusdb$list_crs$tri$crs,
     radius = radius
   )
   # ----------------------------------------------------------------------------
@@ -195,8 +197,8 @@ sedona_tri <- function(
   vect_locations <- terra::vect(sf_locs)
   list_locs <- amadeusdb::batch_split(sf_register, 1000L)
   int_locs <- seq_along(list_locs)
-  chr_locs_crs <- character(0)
-  list_vect_locs <- list()
+  chr_locs_crs <- terra::crs(vect_locations)
+  list_vect_locs <- list(lapply(list_locs, function(l) vect_locations[l, ]))
   dbl_threshold <- if (use_threshold) 5 * max(decay_range) else Inf
   list_params <- c(list(as.integer(use_threshold)), as.list(decay_range))
   list_sql <- lapply(
@@ -241,8 +243,8 @@ sedona_tri <- function(
       )
       list_fields <- tri_fields(from, C0, decay_range)
       chr_columns <- list_fields$columns
-      if (locs_id %in% chr_columns || "year" %in% chr_columns) {
-        stop("TRI output columns must differ from location and time keys.")
+      if (locs_id %in% chr_columns) {
+        stop("`locs_id` must differ from TRI output columns.")
       }
       list_columns[[i]] <- list_fields$columns_sql
       # ------------------------------------------------------------------------
@@ -256,7 +258,7 @@ sedona_tri <- function(
       )
       chr_views <- unique(c(chr_views, "db_tri"))
       # ------------------------------------------------------------------------
-      # Reproject and slice locations once per distinct source CRS.
+      # Reuse prepared blocks; project only if a different source CRS is found.
       chr_source_crs <- terra::crs(from)
       int_crs <- match(chr_source_crs, chr_locs_crs)
       if (is.na(int_crs)) {

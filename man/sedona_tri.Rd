@@ -77,8 +77,10 @@ validation and batching. Source data must be available for every year in
 that sequence; a missing year raises an error from \code{\link[amadeus:process_tri]{amadeus::process_tri()}}.
 
 Each covariate is \code{sum(C0 * exp(-3 * distance / decay_range))}, ignoring
-missing source values. Distances use \code{\link[terra:distance]{terra::distance()}} with locations
-transformed to the source CRS, matching \code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}}. Each
+missing source values. Locations are transformed directly to NAD83
+(\code{EPSG:4269}) by \code{\link[=prepare_locs]{prepare_locs()}}, matching the CRS assigned by
+\code{\link[amadeus:process_tri]{amadeus::process_tri()}}, before any optional buffering. Distances use
+\code{\link[terra:distance]{terra::distance()}}, matching \code{\link[amadeus:calculate_tri]{amadeus::calculate_tri()}}. Each
 location/source pair is measured only once per year, in blocks of at most
 1,000 locations and 1,000 sources. The same distances serve every target
 field and decay range. When thresholding, pairs beyond the largest cutoff
