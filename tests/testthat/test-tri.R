@@ -886,13 +886,23 @@ testthat::test_that("sedona_tri; block indices and totals", {
   )
   locs <- source_locs[rep(1L, 1001L), ]
   locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
+  write_parquet <- sedonadb::sd_write_parquet
+  writes <- 0L
+  testthat::local_mocked_bindings(
+    sd_write_parquet = function(...) {
+      writes <<- writes + 1L
+      write_parquet(...)
+    },
+    .package = "sedonadb"
+  )
   df <- tri_test_collect(tri_test_run(
     file.path(output, "both"), locs = locs, decay_range = 1000L
   ))
   # ----------------------------------------------------------------------------
+  testthat::expect_identical(writes, 2L)
   testthat::expect_equal(
     dimensions,
-    list(c(1000L, 1000L), c(1L, 1000L), c(1000L, 1L), c(1L, 1L))
+    list(c(1000L, 1000L), c(1000L, 1L), c(1L, 1000L), c(1L, 1L))
   )
   testthat::expect_equal(
     df$STACK_AIR_100_01000[c(1, 1001)], rep(3 * expected$STACK_AIR_100, 2)
@@ -1091,6 +1101,17 @@ testthat::test_that("sedona_tri; mixed batches and failed replacements", {
       }
     }
   }
+  # ----------------------------------------------------------------------------
+  # The fixture replaces files outside SedonaDB; discard its old directory list.
+  cache_query <- paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.runtime.list_files_cache_limit'"
+  )
+  cache <- sedonadb::sd_collect(sedonadb::sd_sql(cache_query))$value
+  sedonadb::sd_sql("SET datafusion.runtime.list_files_cache_limit = '0'")
+  sedonadb::sd_sql(paste0(
+    "SET datafusion.runtime.list_files_cache_limit = '", cache, "'"
+  ))
   testthat::expect_false(dir.exists(first))
   testthat::expect_length(list.files(second), 2L)
   checksums <- tri_test_checksums(paths)
@@ -1289,6 +1310,31 @@ testthat::test_that("sedona_tri; no neighbours and repeated/quoted IDs", {
     as.numeric(df[, -(1:2)]),
     2 * as.numeric(actual[actual$site_id == "b", -(1:2)])
   )
+  # ----------------------------------------------------------------------------
+  # Repeated IDs in different blocks still produce one row per ID, including
+  # zero-valued sites. The same global buffers serve both blocks.
+  locs <- tri_test_locs("data.frame")[rep(1L, 1001L), ]
+  locs <- rbind(locs, data.frame(site_id = "far", lon = -100, lat = 45))
+  repeated <- tri_test_collect(tri_test_run(
+    file.path(output, "repeated_blocks"), locs = locs
+  ))
+  testthat::expect_identical(repeated$site_id, c("b", "far"))
+  testthat::expect_equal(
+    as.numeric(repeated[1, -(1:2)]),
+    1001 * as.numeric(actual[actual$site_id == "b", -(1:2)]),
+    tolerance = 1e-10
+  )
+  testthat::expect_true(all(repeated[2, -(1:2)] == 0))
+  # ----------------------------------------------------------------------------
+  # A separate block containing only distant sites must not repeat other sites.
+  locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
+  locs$lon[1001:1002] <- -100
+  locs$lat[1001:1002] <- 45
+  empty_block <- tri_test_collect(tri_test_run(
+    file.path(output, "empty_block"), locs = locs
+  ))
+  testthat::expect_identical(empty_block$site_id, locs$site_id)
+  testthat::expect_true(all(empty_block[1001:1002, -(1:2)] == 0))
 })
 
 ################################################################################
@@ -1409,18 +1455,19 @@ testthat::test_that("sedona_tri; views are cleaned after success and failure", {
     "db_locs",
     "db_tri",
     "db_tri_distance",
-    "db_tri_year_2018",
-    "db_tri_part_000001"
+    "db_tri_locs",
+    "db_tri_year",
+    "db_tri_distance_000001"
   )) {
     # --------------------------------------------------------------------------
     testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
   }
   # ----------------------------------------------------------------------------
   testthat::local_mocked_bindings(
-    batch_write = function(...) {
+    sd_write_parquet = function(...) {
       stop("simulated write failure")
     },
-    .package = "amadeusdb"
+    .package = "sedonadb"
   )
   # ----------------------------------------------------------------------------
   testthat::expect_error(
@@ -1428,9 +1475,156 @@ testthat::test_that("sedona_tri; views are cleaned after success and failure", {
     "simulated write failure"
   )
   # ----------------------------------------------------------------------------
-  for (view in c("db_locs", "db_tri", "db_tri_distance", "db_tri_year_2018")) {
+  for (view in c(
+    "db_locs", "db_tri", "db_tri_distance", "db_tri_locs",
+    "db_tri_year", "db_tri_distance_000001"
+  )) {
     # --------------------------------------------------------------------------
     testthat::expect_error(sedonadb::sd_sql(paste("SELECT * FROM", view)))
+  }
+})
+
+################################################################################
+testthat::test_that("sedona_tri; stream blocks and restore SQL settings", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_stream_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  query <- paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.execution.target_partitions'"
+  )
+  previous <- sedonadb::sd_collect(sedonadb::sd_sql(query))$value
+  reader_query <- paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.execution.parquet.schema_force_view_types'"
+  )
+  reader_before <- sedonadb::sd_collect(sedonadb::sd_sql(reader_query))
+  on.exit(sedonadb::sd_sql(paste0(
+    "SET datafusion.execution.target_partitions = '", previous, "'"
+  )), add = TRUE)
+  locs <- tri_test_locs("data.frame")[rep(1L, 1001L), ]
+  locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
+  write_parquet <- sedonadb::sd_write_parquet
+  distances <- amadeusdb:::tri_distances
+  # ----------------------------------------------------------------------------
+  for (partitions in c(16L, 2L)) {
+    sedonadb::sd_sql(paste0(
+      "SET datafusion.execution.target_partitions = '", partitions, "'"
+    ))
+    local({
+      writes <- 0L
+      output_case <- file.path(output, as.character(partitions))
+      testthat::local_mocked_bindings(
+        tri_distances = function(locs, from, loc_rows, ...) {
+          # The previous location block has reached disk before the next starts.
+          if (loc_rows[1] > 1000L) {
+            testthat::expect_identical(writes, 1L)
+            testthat::expect_error(sedonadb::sd_sql(
+              "SELECT * FROM db_tri_distance_000001"
+            ))
+          }
+          distances(locs, from, loc_rows, ...)
+        },
+        .package = "amadeusdb"
+      )
+      testthat::local_mocked_bindings(
+        sd_write_parquet = function(...) {
+          writes <<- writes + 1L
+          testthat::expect_identical(
+            sedonadb::sd_collect(sedonadb::sd_sql(query))$value,
+            as.character(min(8L, partitions))
+          )
+          testthat::expect_false(file.exists(
+            file.path(output_case, "tri_2018_2018.parquet")
+          ))
+          result <- write_parquet(...)
+          if (partitions == 2L && writes == 2L) stop("interrupted block write")
+          result
+        },
+        .package = "sedonadb"
+      )
+      if (partitions == 16L) {
+        paths <- tri_test_run(output_case, locs = locs)
+        testthat::expect_equal(nrow(tri_test_collect(paths)), 1001L)
+        testthat::expect_length(list.files(paths), 2L)
+      } else {
+        testthat::expect_error(
+          tri_test_run(output_case, locs = locs), "interrupted block write"
+        )
+        testthat::expect_length(list.files(
+          output_case, all.files = TRUE, no.. = TRUE
+        ), 0L)
+      }
+      testthat::expect_identical(writes, 2L)
+      testthat::expect_identical(
+        sedonadb::sd_collect(sedonadb::sd_sql(query))$value,
+        as.character(partitions)
+      )
+      testthat::expect_identical(
+        sedonadb::sd_collect(sedonadb::sd_sql(reader_query)), reader_before
+      )
+    })
+  }
+})
+
+################################################################################
+testthat::test_that("sedona_tri; failed batch moves clean up and allow retry", {
+  # ----------------------------------------------------------------------------
+  output <- tempfile("tri_move_failure_")
+  on.exit(unlink(output, recursive = TRUE), add = TRUE)
+  locs <- tri_test_locs("data.frame")[rep(1L, 1001L), ]
+  locs$site_id <- sprintf("site_%04d", seq_len(nrow(locs)))
+  expected <- tri_test_collect(tri_test_run(
+    file.path(output, "expected"), locs = locs
+  ))
+  # ----------------------------------------------------------------------------
+  for (failed_rename in 1:2) {
+    output_case <- file.path(output, as.character(failed_rename))
+    parquet <- file.path(output_case, "tri_2018_2018.parquet")
+    local({
+      renames <- 0L
+      extract_tri <- amadeusdb::sedona_tri
+      environment(extract_tri) <- list2env(
+        list(file.rename = function(from, to) {
+          renames <<- renames + 1L
+          if (renames == failed_rename) {
+            moved <- rep(FALSE, length(from))
+            # Assembly can fail after one block has already moved successfully.
+            if (length(from) > 1L) {
+              moved[1] <- base::file.rename(from[1], to[1])
+              testthat::expect_true(moved[1])
+            }
+            return(moved)
+          }
+          base::file.rename(from, to)
+        }),
+        parent = environment(extract_tri)
+      )
+      testthat::local_mocked_bindings(
+        sedona_tri = extract_tri,
+        .package = "amadeusdb"
+      )
+      testthat::expect_error(
+        tri_test_run(output_case, locs = locs),
+        paste0(
+          "Could not ", c("assemble", "install")[failed_rename],
+          " TRI batch: ", parquet
+        ),
+        fixed = TRUE
+      )
+      testthat::expect_identical(renames, failed_rename)
+    })
+    # --------------------------------------------------------------------------
+    # Neither a final output nor partially assembled staging files may remain.
+    testthat::expect_false(file.exists(parquet))
+    testthat::expect_length(list.files(
+      output_case, all.files = TRUE, no.. = TRUE
+    ), 0L)
+    testthat::expect_error(sedonadb::sd_sql("SELECT * FROM db_locs"))
+    # --------------------------------------------------------------------------
+    # A retry must calculate and publish the same complete result.
+    actual <- tri_test_collect(tri_test_run(output_case, locs = locs))
+    testthat::expect_equal(actual, expected, tolerance = 1e-10)
   }
 })
 

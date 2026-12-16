@@ -98,6 +98,15 @@ use all extraction locations. Source eligibility is checked once per year
 and range.
 Source values are extracted once per year, and each source geometry block
 is sliced once before pairing it with the location blocks.
+Only one location block's distance tables are retained. Its source
+contributions are aggregated together and written directly to Parquet;
+wide intermediate results are not retained in database views. Repeated
+location identifiers are combined across the written blocks when necessary.
+SQL execution uses at most eight partitions during this call, restoring the
+previous setting on exit. Parquet reads preserve stored string types during
+schema alignment; the reader setting is also restored on exit.
+A batch is installed only after all its years and
+schema alignment have completed successfully.
 
 Points, polygons, and multipolygons are supported. Neighbour selection uses
 polygon centroids, as does \code{\link[terra:nearby]{terra::nearby()}} in the core function; weighting
