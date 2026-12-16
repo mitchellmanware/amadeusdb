@@ -60,6 +60,15 @@
 #' and range.
 #' Source values are extracted once per year, and each source geometry block
 #' is sliced once before pairing it with the location blocks.
+#' Only one location block's distance tables are retained. Its source
+#' contributions are aggregated together and written directly to Parquet;
+#' wide intermediate results are not retained in database views. Repeated
+#' location identifiers are combined across the written blocks when necessary.
+#' SQL execution uses at most eight partitions during this call, restoring the
+#' previous setting on exit. Parquet reads preserve stored string types during
+#' schema alignment; the reader setting is also restored on exit.
+#' A batch is installed only after all its years and
+#' schema alignment have completed successfully.
 #'
 #' Points, polygons, and multipolygons are supported. Neighbour selection uses
 #' polygon centroids, as does [terra::nearby()] in the core function; weighting
@@ -127,7 +136,7 @@ sedona_tri <- function(
   )
   # ----------------------------------------------------------------------------
   # Check `years` and generate sequence.
-  int_years <- sequence_years(year)
+  int_years <- amadeusdb:::sequence_years(year)
   # ----------------------------------------------------------------------------
   # Check common arguments.
   amadeusdb::check_arguments(
@@ -187,6 +196,41 @@ sedona_tri <- function(
     source = "tri"
   )
   # ----------------------------------------------------------------------------
+  # Limit wide aggregate overhead without changing other extractors' settings.
+  chr_partitions <- sedonadb::sd_collect(sedonadb::sd_sql(paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.execution.target_partitions'"
+  )))$value
+  on.exit(
+    sedonadb::sd_sql(paste0(
+      "SET datafusion.execution.target_partitions = '",
+      chr_partitions,
+      "'"
+    )),
+    add = TRUE
+  )
+  sedonadb::sd_sql(paste0(
+    "SET datafusion.execution.target_partitions = '",
+    min(8L, as.integer(chr_partitions)),
+    "'"
+  ))
+  # Keep rewritten Parquet string columns compatible with untouched blocks.
+  chr_view_types <- sedonadb::sd_collect(sedonadb::sd_sql(paste0(
+    "SELECT value FROM information_schema.df_settings WHERE name = ",
+    "'datafusion.execution.parquet.schema_force_view_types'"
+  )))$value
+  on.exit(
+    sedonadb::sd_sql(paste0(
+      "SET datafusion.execution.parquet.schema_force_view_types = '",
+      chr_view_types,
+      "'"
+    )),
+    add = TRUE
+  )
+  sedonadb::sd_sql(
+    "SET datafusion.execution.parquet.schema_force_view_types = 'false'"
+  )
+  # ----------------------------------------------------------------------------
   # Check outputs before reading CSV contents or registering database views.
   lgl_skip <- vapply(chr_parquet, amadeusdb::batch_skip, logical(1))
   if (all(lgl_skip)) {
@@ -203,6 +247,7 @@ sedona_tri <- function(
   chr_row <- make.unique(c(locs_id, "tri_locs_row"))[2]
   sf_register <- sf_locs[, locs_id, drop = FALSE]
   sf_register[[chr_row]] <- seq_len(nrow(sf_locs))
+  lgl_duplicates <- anyDuplicated(sf_locs[[locs_id]]) > 0L
   # ----------------------------------------------------------------------------
   # Prepare invariant geometry, block indices, parameters, and SQL templates.
   vect_locations <- terra::vect(sf_locs)
@@ -212,7 +257,9 @@ sedona_tri <- function(
   dbl_cutoffs <- if (use_threshold) 5 * decay_range else numeric(0)
   dbl_threshold <- if (use_threshold) max(dbl_cutoffs) else Inf
   list_geometry <- list(tri_prepare_geometry(
-    vect_locations, list_locs, dbl_cutoffs
+    vect_locations,
+    list_locs,
+    dbl_cutoffs
   ))
   chr_source_ranges <- paste0("in_range_", seq_along(decay_range))
   list_params <- c(list(as.integer(use_threshold)), as.list(decay_range))
@@ -231,7 +278,9 @@ sedona_tri <- function(
   # ----------------------------------------------------------------------------
   # Initiate database cleanup upon exit.
   chr_views <- character(0)
+  chr_temporary <- character(0)
   on.exit(amadeusdb::cleanup_views(chr_views), add = TRUE)
+  on.exit(unlink(chr_temporary, recursive = TRUE), add = TRUE)
   # ----------------------------------------------------------------------------
   # Register the extraction point data object in the SedonaDB session ! once !.
   amadeusdb::register_locs(sf_register)
@@ -241,10 +290,12 @@ sedona_tri <- function(
     # --------------------------------------------------------------------------
     message("Processing batch ", b, "/", int_nbatch)
     # --------------------------------------------------------------------------
-    # Extract batch years, set database names, and initiate year batch list.
+    # Stage complete location blocks without exposing an unfinished batch.
     int_yearsbatch <- df_years$time[list_batch[[b]]]
-    chr_annual <- sprintf("db_tri_year_%04d", int_yearsbatch)
-    list_columns <- vector("list", length(int_yearsbatch))
+    chr_stage <- tempfile(pattern = ".tri_extract_", tmpdir = output)
+    dir.create(chr_stage)
+    chr_temporary <- c(chr_temporary, chr_stage)
+    chr_annual <- file.path(chr_stage, paste0(int_yearsbatch, ".parquet"))
     for (i in seq_along(int_yearsbatch)) {
       # ------------------------------------------------------------------------
       # Import TRI data with core `amadeus` function.
@@ -261,7 +312,6 @@ sedona_tri <- function(
       if (locs_id %in% chr_columns) {
         stop("`locs_id` must differ from TRI output columns.")
       }
-      list_columns[[i]] <- list_fields$columns_sql
       # ------------------------------------------------------------------------
       # Store each C0 vector once, separate from the shared distance table.
       df_source <- list_fields$source
@@ -269,15 +319,23 @@ sedona_tri <- function(
       # ------------------------------------------------------------------------
       # Reuse prepared blocks; project only if a different source CRS is found.
       chr_source_crs <- terra::crs(from)
-      int_crs <- match(TRUE, vapply(
-        chr_locs_crs, terra::same.crs, logical(1), y = chr_source_crs
-      ))
+      int_crs <- match(
+        TRUE,
+        vapply(
+          chr_locs_crs,
+          terra::same.crs,
+          logical(1),
+          y = chr_source_crs
+        )
+      )
       if (is.na(int_crs)) {
         vect_locs <- terra::project(vect_locations, chr_source_crs)
         chr_locs_crs <- c(chr_locs_crs, chr_source_crs)
         int_crs <- length(chr_locs_crs)
         list_geometry[[int_crs]] <- tri_prepare_geometry(
-          vect_locs, list_locs, dbl_cutoffs
+          vect_locs,
+          list_locs,
+          dbl_cutoffs
         )
       }
       list_year_geometry <- list_geometry[[int_crs]]
@@ -297,44 +355,90 @@ sedona_tri <- function(
       )
       chr_views <- unique(c(chr_views, "db_tri"))
       list_sql_args$sql_sums <- list_fields$sql
+      list_sql_args$year <- int_yearsbatch[i]
+      list_sql_args$sql_columns <- tri_fill_columns(list_fields$columns_sql)
       sql_tri <- glue::glue_data(list_sql$parts, .x = list_sql_args)
+      sql_empty <- glue::glue_data(list_sql$empty, .x = list_sql_args)
       list_sources <- amadeusdb::batch_split(df_source, 1000L)
-      chr_parts <- character(0)
-      for (s in list_sources) {
-        vect_source <- from[s, ]
-        for (l in int_locs) {
+      # Cache only source geometry; source values already live in db_tri.
+      from <- from[, 0]
+      list_source_geometry <- lapply(list_sources, function(s) from[s, ])
+      dir.create(chr_annual[i])
+      for (l in int_locs) {
+        # Scope zero-filled output to this block, retaining original indices.
+        sedonadb::sd_to_view(
+          sedonadb::sd_sql(paste0(
+            "SELECT * FROM db_locs WHERE ",
+            list_sql_args$locs_row_sql,
+            " BETWEEN ",
+            min(list_locs[[l]]),
+            " AND ",
+            max(list_locs[[l]])
+          )),
+          "db_tri_locs",
+          overwrite = TRUE
+        )
+        chr_views <- unique(c(chr_views, "db_tri_locs"))
+        chr_parts <- character(0)
+        for (s in seq_along(list_sources)) {
           # Each distance method is shared across every field and range.
           df_distance <- tri_distances(
             list_year_geometry$locs[[l]],
-            vect_source,
+            list_source_geometry[[s]],
             list_locs[[l]],
-            s,
+            list_sources[[s]],
             dbl_threshold,
             neighbours = list_year_geometry$neighbours[[l]]
           )
           if (!nrow(df_distance)) {
             next
           }
+          chr_part <- sprintf("db_tri_distance_%06d", s)
           sedonadb::sd_to_view(
             sedonadb::as_sedonadb_dataframe(df_distance),
-            "db_tri_distance",
-            overwrite = TRUE
+            chr_part
           )
-          chr_views <- unique(c(chr_views, "db_tri_distance"))
-          chr_part <- sprintf("db_tri_part_%06d", length(chr_parts) + 1L)
-          chr_views <- amadeusdb::compute_view(
-            sql_tri,
-            params = list_params,
-            view = chr_part,
-            all = chr_views
-          )
+          chr_views <- c(chr_views, chr_part)
           chr_parts <- c(chr_parts, chr_part)
         }
+        # ----------------------------------------------------------------------
+        # Aggregate all source blocks once, streaming the wide result to disk.
+        if (length(chr_parts)) {
+          sedonadb::sd_to_view(
+            sedonadb::sd_sql(paste(
+              paste0("SELECT * FROM ", chr_parts),
+              collapse = " UNION ALL "
+            )),
+            "db_tri_distance"
+          )
+          chr_views <- c(chr_views, "db_tri_distance")
+        }
+        sedonadb::sd_write_parquet(
+          sedonadb::sd_sql(
+            if (length(chr_parts)) sql_tri else sql_empty,
+            params = if (length(chr_parts)) {
+              list_params
+            } else {
+              list(int_yearsbatch[i])
+            }
+          ),
+          file.path(chr_annual[i], sprintf("part_%06d.parquet", l)),
+          single_file_output = TRUE
+        )
+        chr_views <- amadeusdb::batch_drop(
+          chr_views,
+          c(if (length(chr_parts)) "db_tri_distance", chr_parts, "db_tri_locs")
+        )
       }
       # ------------------------------------------------------------------------
-      # Retain every location, including locations with no neighbours.
-      sql_columns <- list_fields$columns_sql
-      if (length(chr_parts)) {
+      # Only repeated identifiers require combining the written block totals.
+      if (lgl_duplicates && length(list_locs) > 1L) {
+        chr_views <- amadeusdb::batch_read(
+          chr_annual[i],
+          "db_tri_year",
+          chr_views
+        )
+        sql_columns <- list_fields$columns_sql
         list_sql_args$sql_totals <- paste0(
           "COALESCE(SUM(p.",
           sql_columns,
@@ -342,59 +446,54 @@ sedona_tri <- function(
           sql_columns,
           collapse = ", "
         )
-        list_sql_args$sql_parts <- paste(
-          paste0("SELECT * FROM ", chr_parts),
-          collapse = " UNION ALL "
-        )
+        list_sql_args$sql_parts <- "SELECT * FROM db_tri_year"
         sql_year <- glue::glue_data(list_sql$annual, .x = list_sql_args)
-      } else {
-        list_sql_args$sql_columns <- tri_fill_columns(sql_columns)
-        sql_year <- glue::glue_data(list_sql$empty, .x = list_sql_args)
+        chr_combined <- file.path(
+          chr_stage,
+          paste0(int_yearsbatch[i], "_combined.parquet")
+        )
+        sedonadb::sd_write_parquet(
+          sedonadb::sd_sql(sql_year, params = list(int_yearsbatch[i])),
+          paste0(chr_combined, "/"),
+          single_file_output = FALSE
+        )
+        chr_views <- amadeusdb::batch_drop(chr_views, "db_tri_year")
+        unlink(chr_annual[i], recursive = TRUE)
+        chr_annual[i] <- chr_combined
       }
-      chr_views <- amadeusdb::compute_view(
-        sql_year,
-        list(int_yearsbatch[i]),
-        chr_annual[i],
-        chr_views
-      )
-      chr_views <- amadeusdb::batch_drop(chr_views, chr_parts)
+      chr_views <- amadeusdb::batch_drop(chr_views, "db_tri")
     }
     # --------------------------------------------------------------------------
-    # Align yearly schemas when chemicals or industries vary within a batch.
-    sql_columns <- unique(unlist(list_columns, use.names = FALSE))
-    for (i in seq_along(chr_annual)) {
-      if (!all(sql_columns %in% list_columns[[i]])) {
-        sql_fill <- paste0(
-          "SELECT ",
-          locs_id_sql,
-          ", year, ",
-          tri_fill_columns(sql_columns, list_columns[[i]]),
-          " FROM ",
-          chr_annual[i]
-        )
-        # ----------------------------------------------------------------------
-        # Materialize the aligned yearly columns.
-        chr_views <- amadeusdb::compute_view(
-          sql_fill,
-          list(),
-          chr_annual[i],
-          chr_views
-        )
-      }
-    }
-    # --------------------------------------------------------------------------
-    # A trailing slash makes SedonaDB treat the .parquet path as a directory.
-    amadeusdb::batch_write(
-      locs_id = locs_id_sql,
-      time_id = "year",
-      columns = paste(sql_columns, collapse = ", "),
-      views = chr_annual,
-      parquet = paste0(chr_parquet[b], "/"),
-      single = FALSE
+    # Align schemas on disk, then install the completed batch by renaming files.
+    tri_align_batches(chr_annual, locs_id)
+    chr_files <- unlist(
+      lapply(
+        chr_annual,
+        list.files,
+        pattern = "\\.parquet$",
+        full.names = TRUE,
+        recursive = TRUE
+      ),
+      use.names = FALSE
     )
+    chr_ready <- file.path(chr_stage, "batch")
+    dir.create(chr_ready)
+    if (
+      !all(file.rename(
+        chr_files,
+        file.path(
+          chr_ready,
+          sprintf("part_%06d.parquet", seq_along(chr_files))
+        )
+      ))
+    ) {
+      stop("Could not assemble TRI batch: ", chr_parquet[b])
+    }
+    if (!file.rename(chr_ready, chr_parquet[b])) {
+      stop("Could not install TRI batch: ", chr_parquet[b])
+    }
     # --------------------------------------------------------------------------
-    # Remove yearly views now represented by the written batch.
-    chr_views <- amadeusdb::batch_drop(chr_views, chr_annual)
+    unlink(chr_stage, recursive = TRUE)
   }
   # ----------------------------------------------------------------------------
   # Align all returned batches, including outputs from an earlier run.
@@ -475,16 +574,21 @@ tri_align_batches <- function(
   # ----------------------------------------------------------------------------
   # Replaced datasets must not retain cached listings of their old part files.
   if (any(!vapply(list_columns, identical, logical(1), chr_schema))) {
-    on.exit({
-      chr_cache <- sedonadb::sd_collect(sedonadb::sd_sql(paste0(
-        "SELECT value FROM information_schema.df_settings WHERE name = ",
-        "'datafusion.runtime.list_files_cache_limit'"
-      )))$value
-      sedonadb::sd_sql("SET datafusion.runtime.list_files_cache_limit = '0'")
-      sedonadb::sd_sql(paste0(
-        "SET datafusion.runtime.list_files_cache_limit = '", chr_cache, "'"
-      ))
-    }, add = TRUE)
+    on.exit(
+      {
+        chr_cache <- sedonadb::sd_collect(sedonadb::sd_sql(paste0(
+          "SELECT value FROM information_schema.df_settings WHERE name = ",
+          "'datafusion.runtime.list_files_cache_limit'"
+        )))$value
+        sedonadb::sd_sql("SET datafusion.runtime.list_files_cache_limit = '0'")
+        sedonadb::sd_sql(paste0(
+          "SET datafusion.runtime.list_files_cache_limit = '",
+          chr_cache,
+          "'"
+        ))
+      },
+      add = TRUE
+    )
   }
   # ----------------------------------------------------------------------------
   # Write replacements beside their originals and replace only after success.
@@ -780,7 +884,8 @@ tri_distances <- function(
     dbl_distance
   }
   int_keep <- which(
-    is.finite(dbl_distance) & is.finite(dbl_neighbour) &
+    is.finite(dbl_distance) &
+      is.finite(dbl_neighbour) &
       dbl_neighbour <= threshold
   )
   data.frame(
