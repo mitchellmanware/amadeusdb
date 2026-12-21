@@ -361,6 +361,11 @@ batch_read <- function(
   all
 ) {
   # --------------------------------------------------------------------------
+  # Avoid StringView buffer growth across chained joins.
+  invisible(sedonadb::sd_collect(sedonadb::sd_sql(
+    "SET datafusion.execution.parquet.schema_force_view_types = false"
+  )))
+  # --------------------------------------------------------------------------
   # Register each file group as one logical table without collecting its rows.
   db_source <- sedonadb::sd_read_parquet(path)
   sedonadb::sd_to_view(db_source, view)
