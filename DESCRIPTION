@@ -26,7 +26,7 @@ Suggests:
     dplyr,
     testthat (>= 3.0.0)
 Remotes:
-    NIEHS/amadeus@mm-1120
+    NIEHS/amadeus
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 Config/Needs/website: tidyverse/tidytemplate
